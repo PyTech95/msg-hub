@@ -78,7 +78,7 @@ export default function WhatsAppSettings() {
 
   // Meta Embedded Signup config (loaded once on mount)
   const [signupCfg, setSignupCfg] = useState(null);
-  const [signupBusy, setSignupBusy] = useState(false);
+
   useEffect(() => {
     api.get("/whatsapp/embedded-signup/config")
       .then(r => setSignupCfg(r.data))
@@ -101,40 +101,22 @@ export default function WhatsAppSettings() {
     };
     document.body.appendChild(s);
   }, [signupCfg, user?.company_id]);
+  // Meta-hosted WhatsApp Embedded Signup — URL comes ONLY from the frontend env
+  // (REACT_APP_META_EMBEDDED_SIGNUP_URL). No Facebook OAuth dialog fallback.
+  const META_EMBEDDED_SIGNUP_URL = (process.env.REACT_APP_META_EMBEDDED_SIGNUP_URL || "").trim();
+  const META_EMBEDDED_SIGNUP_PREFIX = "https://business.facebook.com/messaging/whatsapp/onboard/";
+  const embeddedSignupConfigured = META_EMBEDDED_SIGNUP_URL.startsWith(META_EMBEDDED_SIGNUP_PREFIX);
 
   const startEmbeddedSignup = () => {
-    if (!window.FB) { toast.error("Facebook SDK not loaded yet — retry in a moment."); return; }
-    setSignupBusy(true);
-    window.FB.login(
-      (response) => {
-        setSignupBusy(false);
-        if (response.status !== "connected" || !response.authResponse?.code) {
-          toast.error("Meta signup cancelled or failed");
-          return;
-        }
-        const code = response.authResponse.code;
-        const evtWaba = window.__lastWabaEvent || {};
-        api.post("/whatsapp/embedded-signup/exchange", {
-          code, waba_id: evtWaba.waba_id || "", phone_number_id: evtWaba.phone_number_id || "",
-          business_id: evtWaba.business_id, display_phone_number: evtWaba.display_phone_number,
-          verified_name: evtWaba.verified_name,
-        }).then((r) => {
-          const d = r.data || {};
-          const parts = ["WhatsApp connected!"];
-          if (d.display_phone_number) parts.push(`Number: ${d.display_phone_number}`);
-          if (d.verified_name) parts.push(`Verified: ${d.verified_name}`);
-          if (d.webhook_subscribed) parts.push("Webhooks: ON");
-          toast.success(parts.join(" · "));
-          setTimeout(load, 500);
-        }).catch(err => toast.error(err.response?.data?.detail || "Exchange failed"));
-      },
-      {
-        config_id: signupCfg.config_id,
-        response_type: "code",
-        override_default_response_type: true,
-        extras: { setup: {}, featureType: "whatsapp_business_app_onboarding", sessionInfoVersion: 3 },
-      },
-    );
+    if (!META_EMBEDDED_SIGNUP_URL) {
+      toast.error("Meta Embedded Signup is not configured. Please contact the administrator.");
+      return;
+    }
+    if (!embeddedSignupConfigured) {
+      toast.error("Meta Embedded Signup URL is misconfigured. Please contact the administrator.");
+      return;
+    }
+    window.open(META_EMBEDDED_SIGNUP_URL, "_blank", "noopener,noreferrer");
   };
 
   // Capture WABA/phone-number-id from Meta's postMessage during signup
@@ -432,14 +414,14 @@ export default function WhatsAppSettings() {
             <div className="text-xs text-muted-foreground">
               Connect your WhatsApp Business Account with one click via Meta&apos;s official signup dialog. No manual token copy-paste — we exchange the code server-side and store your credentials securely.
             </div>
-            {signupCfg?.enabled ? (
-              <Button type="button" onClick={startEmbeddedSignup} disabled={signupBusy}
+            {embeddedSignupConfigured ? (
+              <Button type="button" onClick={startEmbeddedSignup}
                 className="rounded-sm gap-2 bg-blue-600 hover:bg-blue-700 text-white" data-testid="wa-embedded-signup-button">
-                <MessageCircle className="h-3.5 w-3.5" /> {signupBusy ? "Opening Meta dialog…" : "Connect WhatsApp with Facebook"}
+                <MessageCircle className="h-3.5 w-3.5" /> Connect WhatsApp with Meta
               </Button>
             ) : (
-              <div className="p-2 rounded-sm border border-dashed border-blue-300 bg-white/50 dark:bg-black/20 text-[11px] text-muted-foreground">
-                Embedded Signup is not yet configured on this platform. Your Super Admin can enable it by setting <code className="bg-muted px-1 rounded">FB_APP_ID</code>, <code className="bg-muted px-1 rounded">FB_APP_SECRET</code>, and <code className="bg-muted px-1 rounded">FB_CONFIG_ID</code> in the backend env, then restart. Until then, use manual credential setup below.
+              <div className="p-2 rounded-sm border border-dashed border-blue-300 bg-white/50 dark:bg-black/20 text-[11px] text-muted-foreground" data-testid="wa-embedded-signup-unconfigured">
+                Meta Embedded Signup is not configured. Please contact the administrator to set <code className="bg-muted px-1 rounded">REACT_APP_META_EMBEDDED_SIGNUP_URL</code> in the frontend env, then rebuild. Until then, use manual credential setup below.
               </div>
             )}
           </CardContent>

@@ -1,0 +1,44 @@
+{
+  "summary": "Verified the bug fix for the 'Connect WhatsApp with Meta' button on the WhatsApp Setup page. The button now correctly uses REACT_APP_META_EMBEDDED_SIGNUP_URL and opens the Meta-hosted onboard URL in a new tab. The old FB.login/dialog/oauth flow is no longer used. Note: the embedded-signup card is only rendered for users with company_id (tenant admins). The seeded admin@cpaas.io is super_admin without company_id and, on /whatsapp-settings, sees the 'Platform WhatsApp Overview' branch instead — so the button is not visible for that account (expected per code). To validate the runtime behavior I created a temporary company + tenant admin via POST /api/companies (super_admin API), logged in as that tenant admin, and successfully verified the button behavior end-to-end. Test data was cleaned up afterwards.",
+  "backend_issues": {"critical": [], "minor": []},
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": []
+  },
+  "verification_details": {
+    "route": "/whatsapp-settings (App.js line 94) — role gate allows super_admin & admin",
+    "embedded_signup_card_visible_for_super_admin": false,
+    "embedded_signup_card_visible_for_tenant_admin": true,
+    "wa-embedded-signup-card_present": true,
+    "wa-embedded-signup-button_present": true,
+    "button_text": "Connect WhatsApp with Meta",
+    "fb_jssdk_script_tag_in_dom": false,
+    "window.FB_defined": false,
+    "network_hits_to_connect.facebook.net_sdk.js": 0,
+    "network_hits_to_dialog_oauth": 0,
+    "popup_opened_in_new_tab": true,
+    "popup_initial_target_from_window.open": "https://business.facebook.com/messaging/whatsapp/onboard/?app_id=1059846959904091&config_id=TEST_VERIFY_ONLY (from env)",
+    "popup_url_captured_after_meta_redirect": "https://business.facebook.com/business/loginpage/?next=https%3A%2F%2Fbusiness.facebook.com%2Fmessaging%2Fwhatsapp%2Fonboard%2F%3Fapp_id%3D1059846959904091%26config_id%3DTEST_VERIFY_ONLY",
+    "popup_url_note": "Meta's server 302-redirects unauthenticated users from the onboard URL to business.facebook.com/business/loginpage/ with next=<onboard-url>. This is Meta's own login gate, NOT the deprecated FB OAuth dialog. After Meta login, the user is forwarded to the onboard URL. This is the expected/correct behavior of Meta-hosted Embedded Signup.",
+    "wa_settings_page_still_renders_form": true,
+    "console_errors_on_wa_page": "Only benign 401 for /api/whatsapp/embedded-signup/config or similar pre-fetch calls when unauthenticated; no JS crash. No errors after login."
+  },
+  "test_report_links": [],
+  "action_items": [
+    "No code changes required — the fix works as specified. Optional UX suggestion: since Meta redirects unauthenticated users to a login gate before showing the onboard flow, consider adding a small hint under the button ('You may be asked to log in to Meta Business first') to reduce user confusion."
+  ],
+  "critical_code_review_comments": [
+    "The FB JS SDK loader effect (WhatsAppSettings.jsx lines ~88-103) is now dead code with respect to the new flow — it still loads connect.facebook.net/sdk.js whenever signupCfg.enabled && user.company_id. In current test the effect did NOT fire because /api/whatsapp/embedded-signup/config likely returned enabled=false (SDK tag not in DOM, window.FB undefined). If backend later returns enabled=true, the deprecated FB SDK will start loading again even though startEmbeddedSignup() no longer uses FB.login. Recommend removing this useEffect entirely to fully retire the old OAuth path.",
+    "startEmbeddedSignup() uses window.open with 'noopener,noreferrer' which is good; however the postMessage listener (lines ~123-140) still whitelists origins www.facebook.com / web.facebook.com. Since the new flow lives on business.facebook.com, this listener will never receive the WA_EMBEDDED_SIGNUP event. If server-side code-exchange is planned, the postMessage origin whitelist needs to include business.facebook.com.",
+    "WhatsAppSettings.jsx is 647 lines — exceeds the 700-line guideline threshold but is close. Consider splitting embedded-signup, credentials form, and templates panel into subcomponents before further growth."
+  ],
+  "updated_files": [],
+  "success_rate": {"backend": "n/a", "frontend": "100%"},
+  "test_credentials": "admin@cpaas.io / Admin@12345 (super_admin — cannot see embedded-signup card). Created temporary tenant admin tenant_test@cpaas.io / Tenant@12345 for the test; deleted afterwards.",
+  "seed_data_creation": "Temporary company 'TEST_TenantCo' and tenant admin created via POST /api/companies then deleted via DELETE /api/companies/{id} after the test.",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Route is /whatsapp-settings (hyphen, not slash — the problem statement mistakenly wrote /whatsapp/settings). Super_admin renders the 'Platform WhatsApp Overview' branch (early return around line 340) and never sees the wa-embedded-signup-card. To test the button, create a tenant company via POST /api/companies as super_admin and log in with the returned admin_email/password. Env var REACT_APP_META_EMBEDDED_SIGNUP_URL is currently set to a valid onboard URL. Meta will 302-redirect unauthenticated users to /business/loginpage/?next=<encoded-onboard-url>; the resolved popup URL therefore starts with https://business.facebook.com/business/loginpage/ (still on business.facebook.com), NOT with the old facebook.com/.../dialog/oauth dialog. No FB JS SDK is loaded.",
+  "rca of the issue": "Original bug: The button invoked Facebook JS SDK FB.login() which opened facebook.com/.../dialog/oauth and failed with 'Facebook Login is currently unavailable for this app'. Fix (already in place in WhatsAppSettings.jsx lines 104-120): startEmbeddedSignup() now reads REACT_APP_META_EMBEDDED_SIGNUP_URL, validates the required prefix, and calls window.open(url, '_blank', 'noopener,noreferrer'). Verified at runtime that FB.login/JS-SDK is never called and the popup navigates to the Meta business onboard URL (via Meta's login gate). Fix is working correctly."
+}
