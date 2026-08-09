@@ -76,31 +76,6 @@ export default function WhatsAppSettings() {
   const [sending, setSending] = useState(false);
   const [sendResult, setSendResult] = useState(null);
 
-  // Meta Embedded Signup config (loaded once on mount)
-  const [signupCfg, setSignupCfg] = useState(null);
-
-  useEffect(() => {
-    api.get("/whatsapp/embedded-signup/config")
-      .then(r => setSignupCfg(r.data))
-      .catch(() => setSignupCfg({ enabled: false, reason: "Failed to load signup config" }));
-  }, []);
-
-  // Load FB JS SDK once, only when signup is enabled and user is a company admin
-  useEffect(() => {
-    if (!signupCfg?.enabled || !user?.company_id) return;
-    if (window.FB || document.getElementById("fb-jssdk-loader")) return;
-    const s = document.createElement("script");
-    s.id = "fb-jssdk-loader";
-    s.async = true; s.defer = true; s.crossOrigin = "anonymous";
-    s.src = `https://connect.facebook.net/en_US/sdk.js`;
-    s.onload = () => {
-      window.fbAsyncInit = () => {
-        window.FB.init({ appId: signupCfg.app_id, cookie: true, xfbml: true, version: signupCfg.graph_version });
-      };
-      window.fbAsyncInit();
-    };
-    document.body.appendChild(s);
-  }, [signupCfg, user?.company_id]);
   // Meta-hosted WhatsApp Embedded Signup — URL comes ONLY from the frontend env
   // (REACT_APP_META_EMBEDDED_SIGNUP_URL). No Facebook OAuth dialog fallback.
   const META_EMBEDDED_SIGNUP_URL = (process.env.REACT_APP_META_EMBEDDED_SIGNUP_URL || "").trim();
@@ -118,21 +93,6 @@ export default function WhatsAppSettings() {
     }
     window.open(META_EMBEDDED_SIGNUP_URL, "_blank", "noopener,noreferrer");
   };
-
-  // Capture WABA/phone-number-id from Meta's postMessage during signup
-  useEffect(() => {
-    const onMsg = (e) => {
-      if (e.origin !== "https://www.facebook.com" && e.origin !== "https://web.facebook.com") return;
-      try {
-        const data = typeof e.data === "string" ? JSON.parse(e.data) : e.data;
-        if (data?.type === "WA_EMBEDDED_SIGNUP") {
-          window.__lastWabaEvent = { ...(window.__lastWabaEvent || {}), ...(data.data || {}) };
-        }
-      } catch (_) { /* not our message */ }
-    };
-    window.addEventListener("message", onMsg);
-    return () => window.removeEventListener("message", onMsg);
-  }, []);
 
   const load = async () => {
     try {
