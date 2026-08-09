@@ -1,0 +1,94 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@import url("https://fonts.googleapis.com/css2?family=Chivo:wght@400;600;700;900&family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap");
+
+@layer base {
+  :root {
+    --background: 0 0% 100%;
+    --foreground: 224 71% 4%;
+    --card: 0 0% 100%;
+    --card-foreground: 224 71% 4%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 224 71% 4%;
+    --primary: 24 95% 53%;
+    --primary-foreground: 0 0% 100%;
+    --secondary: 220 14% 96%;
+    --secondary-foreground: 224 71% 4%;
+    --muted: 220 14% 96%;
+    --muted-foreground: 220 9% 46%;
+    --accent: 24 100% 96%;
+    --accent-foreground: 24 95% 30%;
+    --destructive: 0 84% 47%;
+    --destructive-foreground: 0 0% 100%;
+    --border: 220 13% 91%;
+    --input: 220 13% 91%;
+    --ring: 24 95% 53%;
+    --chart-1: 24 95% 53%;
+    --chart-2: 142 71% 45%;
+    --chart-3: 220 100% 50%;
+    --chart-4: 25 5% 35%;
+    --chart-5: 280 70% 50%;
+    --radius: 0.25rem;
+  }
+  .dark {
+    --background: 0 0% 4%;
+    --foreground: 210 20% 98%;
+    --card: 0 0% 9%;
+    --card-foreground: 210 20% 98%;
+    --popover: 0 0% 9%;
+    --popover-foreground: 210 20% 98%;
+    --primary: 24 95% 58%;
+    --primary-foreground: 0 0% 100%;
+    --secondary: 0 0% 15%;
+    --secondary-foreground: 210 20% 98%;
+    --muted: 0 0% 15%;
+    --muted-foreground: 215 14% 65%;
+    --accent: 24 40% 18%;
+    --accent-foreground: 24 90% 85%;
+    --destructive: 0 72% 51%;
+    --destructive-foreground: 0 0% 100%;
+    --border: 0 0% 15%;
+    --input: 0 0% 15%;
+    --ring: 24 95% 58%;
+    --chart-1: 24 95% 58%;
+    --chart-2: 142 71% 45%;
+    --chart-3: 217 91% 60%;
+    --chart-4: 25 5% 65%;
+    --chart-5: 280 70% 65%;
+  }
+}
+
+@layer base {
+  * { @apply border-border; }
+  html, body, #root { height: 100%; }
+  body {
+    @apply bg-background text-foreground;
+    font-family: "IBM Plex Sans", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+  h1, h2, h3, h4, h5 { font-family: "Chivo", system-ui, sans-serif; letter-spacing: -0.02em; }
+  .font-mono, code, pre { font-family: "IBM Plex Mono", ui-monospace, monospace; }
+}
+
+/* Custom scrollbar */
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: hsl(var(--border)); border-radius: 4px; }
+::-webkit-scrollbar-thumb:hover { background: hsl(var(--muted-foreground)); }
+
+/* Sidebar nav active state */
+.nav-link {
+  @apply flex items-center gap-3 px-3 py-2 text-sm rounded-sm text-muted-foreground hover:text-foreground hover:bg-accent transition-colors;
+}
+.nav-link.active {
+  @apply bg-accent text-foreground font-medium;
+}
+
+/* Channel-tinted left border for inbox rows */
+.row-sms    { border-left: 3px solid #3B82F6; }
+.row-whatsapp { border-left: 3px solid #25D366; }
+.row-rcs    { border-left: 3px solid #F97316; }
+.row-voice  { border-left: 3px solid #57534E; }
