@@ -859,6 +859,10 @@ async def on_startup():
     await db.campaign_recipients.create_index("campaign_id")
     await db.campaign_recipients.create_index([("campaign_id", 1), ("contact_id", 1)], unique=True, sparse=True)
     await db.conversations.create_index([("company_id", 1), ("last_message_at", -1)])
+    # Template header media persisted in GridFS + metadata collection for preview/reuse.
+    await db.wa_template_media.create_index("id", unique=True)
+    await db.wa_template_media.create_index([("company_id", 1), ("waba_id", 1), ("template_name", 1), ("language", 1)])
+    await db.wa_template_media.create_index([("company_id", 1), ("created_at", -1)])
     await seed()
     asyncio.create_task(campaign_scheduler_loop())
     log.info("CPaaS backend ready.")
@@ -869,32 +873,86 @@ async def on_shutdown():
 
 
 async def seed():
-    # Users
-    admin_email = os.environ.get("ADMIN_EMAIL", "admin@cpaas.io")
-    admin_pw = os.environ.get("ADMIN_PASSWORD", "Admin@12345")
+    # Platform admin comes only from environment variables.
+    # No hard-coded/demo credentials are created in production or local development.
+    admin_email = (os.environ.get("ADMIN_EMAIL") or "").strip().lower()
+    admin_pw = os.environ.get("ADMIN_PASSWORD") or ""
+    if not admin_email or not admin_pw:
+        raise RuntimeError("ADMIN_EMAIL and ADMIN_PASSWORD must be set in backend/.env")
+    if len(admin_pw) < 8:
+        raise RuntimeError("ADMIN_PASSWORD must be at least 8 characters")
+
     existing = await db.users.find_one({"email": admin_email})
     if not existing:
         await db.users.insert_one({
             "id": new_id(), "email": admin_email, "password_hash": hash_pw(admin_pw),
-            "name": "Super Admin", "role": "super_admin", "token_version": 1,
-            "created_at": iso(now_utc()),
+            "name": "Super Admin", "role": "super_admin", "company_id": None,
+            "token_version": 1, "created_at": iso(now_utc()),
         })
+        log.info("Platform admin created from ADMIN_EMAIL: %s", admin_email)
     else:
-        upd = {}
-        if not verify_pw(admin_pw, existing["password_hash"]):
+        upd = {"role": "super_admin", "company_id": None}
+        if not verify_pw(admin_pw, existing.get("password_hash", "")):
             upd["password_hash"] = hash_pw(admin_pw)
-        if "token_version" not in existing:
+            # Invalidate old sessions whenever the ENV password changes.
+            upd["token_version"] = existing.get("token_version", 1) + 1
+        elif "token_version" not in existing:
             upd["token_version"] = 1
-        if upd:
-            await db.users.update_one({"email": admin_email}, {"$set": upd})
+        await db.users.update_one({"email": admin_email}, {"$set": upd})
 
-    agent_email = "agent@cpaas.io"
-    if not await db.users.find_one({"email": agent_email}):
-        await db.users.insert_one({
-            "id": new_id(), "email": agent_email, "password_hash": hash_pw("Agent@12345"),
-            "name": "Ravi Sharma", "role": "agent", "token_version": 1,
-            "created_at": iso(now_utc()),
-        })
+    # Optional one-time cleanup of the old demo accounts. Enable explicitly in .env.
+    if (os.environ.get("REMOVE_LEGACY_DEMO_USERS") or "false").strip().lower() == "true":
+        legacy_emails = [e for e in ("admin@cpaas.io", "agent@cpaas.io") if e != admin_email]
+        if legacy_emails:
+            result = await db.users.delete_many({"email": {"$in": legacy_emails}})
+            if result.deleted_count:
+                log.info("Removed %s legacy demo user(s)", result.deleted_count)
+
+    # Optional one-time cleanup of legacy seeded demo DATA (contacts/inbox/campaigns).
+    # This is deliberately opt-in and targets only the exact records created by the old seed().
+    # It does NOT delete arbitrary contacts/messages. Set REMOVE_LEGACY_DEMO_DATA=true once,
+    # start the backend, verify the cleanup log, then set it back to false.
+    if (os.environ.get("REMOVE_LEGACY_DEMO_DATA") or "false").strip().lower() == "true":
+        demo_names = [
+            "Aarav Mehta", "Priya Iyer", "Rohan Kapoor", "Sneha Reddy", "Vikram Singh",
+            "Ananya Joshi", "Karan Verma", "Isha Banerjee", "Manish Gupta", "Neha Pillai",
+            "Arjun Nair", "Riya Malhotra", "Dev Patel", "Tara Bhatt", "Sahil Chawla",
+        ]
+        demo_phones = [
+            "+919876543210", "+919812345678", "+919998877665", "+919812340099",
+            "+918765432109", "+917654321098", "+916543210987", "+919900112233",
+            "+919800123456", "+918800123456", "+917700123456", "+916600123456",
+            "+919955667788", "+919844556677", "+919733445566",
+        ]
+        demo_contact_rows = await db.contacts.find({
+            "$or": [
+                {"name": {"$in": demo_names}, "phone": {"$in": demo_phones}},
+                {"email": {"$regex": r"@example\.com$", "$options": "i"}, "name": {"$in": demo_names}},
+            ]
+        }, {"_id": 0, "id": 1}).to_list(100)
+        demo_contact_ids = [r.get("id") for r in demo_contact_rows if r.get("id")]
+        if demo_contact_ids:
+            await db.message_events.delete_many({"message_id": {"$in": [
+                r.get("id") for r in await db.messages.find(
+                    {"contact_id": {"$in": demo_contact_ids}}, {"_id": 0, "id": 1}
+                ).to_list(10000) if r.get("id")
+            ]}})
+            await db.messages.delete_many({"contact_id": {"$in": demo_contact_ids}})
+            await db.conversations.delete_many({"contact_id": {"$in": demo_contact_ids}})
+            await db.call_logs.delete_many({"contact_id": {"$in": demo_contact_ids}})
+            await db.campaign_recipients.delete_many({"contact_id": {"$in": demo_contact_ids}})
+            deleted_contacts = await db.contacts.delete_many({"id": {"$in": demo_contact_ids}})
+            log.info("Removed %s legacy seeded demo contact(s) and linked inbox data", deleted_contacts.deleted_count)
+
+        await db.contact_lists.delete_many({"name": {"$in": ["Diwali Promo", "VIP Customers", "New Signups"]}})
+        await db.templates.delete_many({"name": {"$in": ["Welcome SMS", "WA Order Update", "RCS Diwali Offer", "Voice OTP Verify"]}})
+        await db.campaigns.delete_many({"name": {"$in": ["Diwali Promo Blast", "OTP Voice Verify", "New Signup SMS"]}})
+        await db.provider_accounts.delete_many({"name": {"$in": [
+            "Airtel IQ SMS", "Airtel IQ WhatsApp", "Airtel IQ Voice",
+            "Twilio SMS (Mock)", "Gupshup WhatsApp (Mock)", "Google RBM (Mock)",
+            "Exotel Voice (Mock)", "Slack (Mock)"
+        ]}, "mock": True})
+
     # Backfill token_version on legacy users
     await db.users.update_many({"token_version": {"$exists": False}}, {"$set": {"token_version": 1}})
 
@@ -928,7 +986,7 @@ async def seed():
         })
 
     # Demo sample data — only in demo mode, and only once
-    if (os.environ.get("DEMO_MODE") or "true").strip().lower() != "true":
+    if (os.environ.get("DEMO_MODE") or "false").strip().lower() != "true":
         return
     if await db.contacts.count_documents({}) > 0:
         return
@@ -2318,10 +2376,16 @@ async def _send_one_campaign_recipient(campaign_id: str, channel: str, adapter, 
         async with _get_channel_sem(channel):
             # WhatsApp APPROVED template broadcast (required for cold sends outside 24h window)
             if channel == "whatsapp" and tpl.get("template_name"):
+                campaign_components = await _prepare_wa_template_send_components(
+                    company_id=company_id,
+                    template_name=tpl["template_name"],
+                    language_code=tpl.get("template_language") or "en_US",
+                    components=tpl.get("template_components") or [],
+                )
                 resp = await adapter.send_template(
                     c["phone"], tpl["template_name"],
                     language_code=tpl.get("template_language") or "en_US",
-                    components=tpl.get("template_components") or [],
+                    components=campaign_components or None,
                     company_id=company_id,
                 )
             else:
@@ -2408,12 +2472,21 @@ async def _enqueue_recipient_celery(campaign_id: str, channel: str, tpl: dict, c
                                         {"$inc": {"balance_paise": price_paise},
                                          "$set": {"updated_at": iso(now_utc())}})
         return "failed"
+    queued_components = tpl.get("template_components")
+    if channel == "whatsapp" and tpl.get("template_name"):
+        queued_components = await _prepare_wa_template_send_components(
+            company_id=company_id,
+            template_name=tpl["template_name"],
+            language_code=tpl.get("template_language") or "en_US",
+            components=tpl.get("template_components") or [],
+            phone_number_id=tpl.get("phone_number_id"),
+        )
     task.delay(
         message_id=mid, campaign_id=campaign_id, company_id=company_id,
         channel=channel, to_phone=c["phone"], body=body,
         template_name=tpl.get("template_name"),
         template_language=tpl.get("template_language") or "en_US",
-        template_components=tpl.get("template_components"),
+        template_components=queued_components,
         phone_number_id=tpl.get("phone_number_id"),
     )
     return "queued"
@@ -2552,6 +2625,142 @@ async def delete_campaign(campaign_id: str, user: dict = Depends(require_roles("
     await db.campaign_recipients.delete_many(cflt(user, {"campaign_id": campaign_id}))
     return {"ok": True}
 
+# ───────────────────────── WhatsApp template send media ─────────────────────────
+async def _prepare_wa_template_send_components(
+    *,
+    company_id: Optional[str],
+    template_name: str,
+    language_code: str,
+    components: Optional[List[Dict[str, Any]]] = None,
+    phone_number_id: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Attach the saved IMAGE/VIDEO/DOCUMENT header media to a template send.
+
+    Template creation uses Meta's resumable ``header_handle`` only for review.
+    Sending a media-header template requires a WhatsApp media id in the HEADER
+    component. For templates created through this console we keep the original
+    file in GridFS, upload it to the selected WhatsApp phone number's /media
+    endpoint, cache that media id, and inject the required component.
+    """
+    # Deep-copy the user supplied payload so callers can safely reuse their object.
+    comps: List[Dict[str, Any]] = json.loads(json.dumps(components or []))
+
+    # Respect an explicitly supplied media header. This also lets API clients
+    # override the console's saved asset when they already have a Meta media id.
+    for comp in comps:
+        if (comp.get("type") or "").lower() != "header":
+            continue
+        for param in comp.get("parameters") or []:
+            if (param.get("type") or "").lower() in ("image", "video", "document"):
+                return comps
+
+    # Resolve the actual sender credentials first because Meta media ids are tied
+    # to the WhatsApp phone-number account used for the send.
+    try:
+        creds = await (
+            meta_wa_credentials(company_id, phone_number_id)
+            if phone_number_id
+            else meta_wa_credentials(company_id)
+        )
+    except HTTPException:
+        raise
+    if not creds:
+        return comps
+
+    query: Dict[str, Any] = {
+        "company_id": company_id,
+        "template_name": (template_name or "").strip().lower(),
+        "language": (language_code or "en_US").strip() or "en_US",
+        "status": {"$ne": "template_deleted"},
+    }
+    if (creds.get("waba_id") or "").strip():
+        query["waba_id"] = creds["waba_id"].strip()
+
+    media_doc = await db.wa_template_media.find_one(
+        query, {"_id": 0}, sort=[("created_at", -1)]
+    )
+    if not media_doc or not media_doc.get("gridfs_id"):
+        return comps
+
+    media_type = (media_doc.get("header_format") or "").strip().lower()
+    if media_type not in ("image", "video", "document"):
+        return comps
+
+    selected_phone_id = str(creds.get("phone_number_id") or phone_number_id or "")
+    meta_media_id: Optional[str] = None
+
+    # Meta media ids are temporary. Reuse a recent cached id for the same sender
+    # so campaigns do not re-upload the same video/image for every recipient.
+    cache_rows = media_doc.get("send_media_cache") or []
+    cache_cutoff = now_utc() - timedelta(days=25)
+    for row in cache_rows:
+        if str(row.get("phone_number_id") or "") != selected_phone_id:
+            continue
+        uploaded_at = row.get("uploaded_at")
+        try:
+            dt = datetime.fromisoformat(str(uploaded_at).replace("Z", "+00:00"))
+        except Exception:
+            dt = None
+        if row.get("media_id") and dt and dt > cache_cutoff:
+            meta_media_id = str(row["media_id"])
+            break
+
+    if not meta_media_id:
+        from bson import ObjectId
+        try:
+            stream = await media_fs.open_download_stream(ObjectId(media_doc["gridfs_id"]))
+        except Exception:
+            raise HTTPException(400, "Saved template header media is missing from GridFS. Re-upload the template media.")
+
+        chunks: List[bytes] = []
+        total = 0
+        max_bytes = 100 * 1024 * 1024
+        while True:
+            chunk = await stream.read(512 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise HTTPException(413, "Saved template media is larger than the 100 MB console limit")
+            chunks.append(chunk)
+        file_bytes = b"".join(chunks)
+        if not file_bytes:
+            raise HTTPException(400, "Saved template header media is empty")
+
+        upload = await meta_wa.upload_media(
+            creds,
+            file_bytes,
+            media_doc.get("filename") or f"template-header.{media_type}",
+            media_doc.get("mime_type") or "application/octet-stream",
+        )
+        if not upload.get("ok") or not upload.get("media_id"):
+            raise HTTPException(400, f"Could not prepare template {media_type} for sending: {upload.get('error') or 'Meta media upload failed'}")
+        meta_media_id = str(upload["media_id"])
+
+        # Keep caches for other sender numbers, replace the current sender cache.
+        new_cache = [r for r in cache_rows if str(r.get("phone_number_id") or "") != selected_phone_id]
+        new_cache.append({
+            "phone_number_id": selected_phone_id,
+            "media_id": meta_media_id,
+            "uploaded_at": iso(now_utc()),
+        })
+        await db.wa_template_media.update_one(
+            {"id": media_doc["id"]},
+            {"$set": {"send_media_cache": new_cache, "updated_at": iso(now_utc())}},
+        )
+
+    media_payload: Dict[str, Any] = {"id": meta_media_id}
+    if media_type == "document" and media_doc.get("filename"):
+        media_payload["filename"] = media_doc["filename"]
+
+    # Meta expects media-header parameters before body/button components.
+    comps.insert(0, {
+        "type": "header",
+        "parameters": [{"type": media_type, media_type: media_payload}],
+    })
+    return comps
+
+
 # ───────────────────────── Messages (single send + logs) ─────────────────────────
 @api.post("/messages/send")
 async def send_message(body: SendMessageIn, background: BackgroundTasks, user: dict = Depends(current_user)):
@@ -2568,11 +2777,19 @@ async def send_message(body: SendMessageIn, background: BackgroundTasks, user: d
         "provider_message_id": None, "campaign_id": None, "company_id": user.get("company_id"),
         "created_at": iso(now_utc()), "updated_at": iso(now_utc()),
     }
+    prepared_template_components: List[Dict[str, Any]] = body.template_components or []
     if is_wa_template:
+        prepared_template_components = await _prepare_wa_template_send_components(
+            company_id=user.get("company_id"),
+            template_name=body.template_name.strip(),
+            language_code=(body.template_language or "en_US").strip(),
+            components=body.template_components or [],
+            phone_number_id=body.phone_number_id,
+        )
         msg["meta"] = {
             "template_name": body.template_name.strip(),
             "template_language": (body.template_language or "en_US").strip(),
-            "template_components": body.template_components or [],
+            "template_components": prepared_template_components,
         }
     await db.messages.insert_one(msg)
     # Wallet check + debit (skipped for Super Admin / no-company sends)
@@ -2590,7 +2807,7 @@ async def send_message(body: SendMessageIn, background: BackgroundTasks, user: d
             resp = await adapter.send_template(
                 contact["phone"], body.template_name.strip(),
                 language_code=(body.template_language or "en_US").strip(),
-                components=body.template_components or None,
+                components=prepared_template_components or None,
                 company_id=user.get("company_id"),
                 phone_number_id=body.phone_number_id,
             )
@@ -4255,13 +4472,37 @@ async def list_wa_templates(status: Optional[str] = None, limit: int = 100,
         access_token, waba_id, graph_version=graph_version, limit=limit)
     if not result["ok"]:
         return {"ok": False, "templates": [], "error": result["error"]}
-    # Enrich each template with body preview + variable count so the UI can render dropdowns cleanly.
+    # Load locally persisted header assets. Meta returns a header_handle for template
+    # creation, not a browser-viewable media URL, so GridFS is the authoritative
+    # preview source for media uploaded through this console.
+    media_query = {"company_id": user.get("company_id"), "waba_id": waba_id,
+                   "template_name": {"$exists": True, "$ne": None}}
+    local_media_docs = await db.wa_template_media.find(media_query, {"_id": 0}).sort("created_at", -1).to_list(length=1000)
+    local_media_by_key = {}
+    for m in local_media_docs:
+        key = ((m.get("template_name") or "").lower(), m.get("language") or "en_US")
+        if key not in local_media_by_key:
+            local_media_by_key[key] = m
+
+    # Enrich each template with body preview + variable count + local GridFS media.
     templates = []
     for t in result["templates"]:
         st = (t.get("status") or "").upper()
         if status and st != status.upper():
             continue
         components = t.get("components") or []
+        local_media = local_media_by_key.get(((t.get("name") or "").lower(), t.get("language") or "en_US"))
+        header_media = None
+        if local_media and local_media.get("gridfs_id"):
+            header_media = {
+                "id": local_media.get("id"),
+                "gridfs_id": local_media.get("gridfs_id"),
+                "preview_url": f"/api/media/{local_media.get('gridfs_id')}",
+                "filename": local_media.get("filename"),
+                "mime_type": local_media.get("mime_type"),
+                "header_format": local_media.get("header_format"),
+                "size": local_media.get("size"),
+            }
         templates.append({
             "name": t.get("name"),
             "language": t.get("language"),
@@ -4273,6 +4514,7 @@ async def list_wa_templates(status: Optional[str] = None, limit: int = 100,
             "variable_count": _template_variable_count(components),
             "variables": _template_variables_by_component(components),
             "components": components,
+            "header_media": header_media,
         })
     templates.sort(key=lambda t: (0 if t["status"] == "APPROVED" else 1, t["name"] or ""))
     return {"ok": True, "templates": templates, "count": len(templates), "waba_id": waba_id}
@@ -4292,6 +4534,9 @@ class WATemplateIn(BaseModel):
     header_format: Optional[str] = None  # NONE / TEXT / IMAGE / VIDEO / DOCUMENT
     header_text: Optional[str] = None
     header_example: Optional[str] = None
+    # Local persisted template-header asset (MongoDB GridFS metadata id).
+    # header_example remains the Meta resumable-upload header_handle.
+    header_media_id: Optional[str] = None
     body_text: str = Field(min_length=1)
     body_examples: Optional[List[str]] = None
     footer_text: Optional[str] = None
@@ -4331,7 +4576,8 @@ def _build_template_components(body: WATemplateIn) -> List[Dict[str, Any]]:
             hcomp["example"] = {"header_text": [body.header_example]}
         comps.append(hcomp)
     elif hf in ("IMAGE", "VIDEO", "DOCUMENT") and body.header_example:
-        # header_example is a public sample media URL for these formats
+        # header_example stores the Meta resumable-upload header_handle returned by
+        # POST /whatsapp/templates/header-media. It is not a public media URL.
         comps.append({"type": "HEADER", "format": hf,
                       "example": {"header_handle": [body.header_example]}})
     # BODY (required)
@@ -4363,6 +4609,119 @@ def _build_template_components(body: WATemplateIn) -> List[Dict[str, Any]]:
     return comps
 
 
+@api.post("/whatsapp/templates/header-media")
+async def upload_wa_template_header_media(
+    file: UploadFile = File(...),
+    header_format: str = Form(...),
+    user: dict = Depends(require_roles("super_admin", "admin")),
+):
+    """Persist a template header file in GridFS, upload it to Meta, and return both refs.
+
+    GridFS is the permanent local source used by the console preview. Meta's
+    header_handle is only for template creation and is not a browser media URL.
+    """
+    hf = (header_format or "").strip().upper()
+    if hf not in ("IMAGE", "VIDEO", "DOCUMENT"):
+        raise HTTPException(400, "header_format must be IMAGE, VIDEO or DOCUMENT")
+
+    filename = (file.filename or "template-header").strip() or "template-header"
+    mime = (file.content_type or "application/octet-stream").split(";", 1)[0].strip().lower()
+
+    if hf == "IMAGE" and not mime.startswith("image/"):
+        raise HTTPException(400, "Please select an image file")
+    if hf == "VIDEO" and not mime.startswith("video/"):
+        raise HTTPException(400, "Please select a video file")
+    if hf == "DOCUMENT" and (mime.startswith("image/") or mime.startswith("video/") or mime.startswith("audio/")):
+        raise HTTPException(400, "Please select a document file")
+
+    # Keep the existing console cap. GridFS stores the bytes in chunks, but we
+    # intentionally validate size before writing/uploading to Meta.
+    max_bytes = 100 * 1024 * 1024
+    content = await file.read(max_bytes + 1)
+    if not content:
+        raise HTTPException(400, "Selected file is empty")
+    if len(content) > max_bytes:
+        raise HTTPException(413, "Template header sample is too large (max 100 MB in this console)")
+
+    creds = await _resolve_wa_creds_for_template_write(user)
+    app_id = (os.environ.get("FB_APP_ID") or os.environ.get("FACEBOOK_APP_ID") or "").strip()
+    if not app_id:
+        raise HTTPException(400, "FB_APP_ID (Meta App ID) is required for template media upload")
+
+    # 1) Upload to Meta to get the template header_handle.
+    result = await meta_wa.upload_template_header_sample(
+        creds["access_token"], app_id, content, filename, mime, creds["graph_version"]
+    )
+    if not result.get("ok"):
+        raise HTTPException(400, result.get("error") or "Meta template media upload failed")
+
+    # 2) Persist the exact same bytes in MongoDB GridFS for permanent local preview.
+    media_id = new_id()
+    gridfs_id = await media_fs.upload_from_stream(
+        filename,
+        io.BytesIO(content),
+        metadata={
+            "company_id": user.get("company_id"),
+            "uploaded_by": user.get("id"),
+            "mime_type": mime,
+            "source": "template_header",
+            "header_format": hf,
+            "template_media_id": media_id,
+            "size": len(content),
+            "created_at": iso(now_utc()),
+        },
+    )
+    media_doc = {
+        "id": media_id,
+        "company_id": user.get("company_id"),
+        "uploaded_by": user.get("id"),
+        "waba_id": creds.get("waba_id"),
+        "gridfs_id": str(gridfs_id),
+        "header_handle": result["header_handle"],
+        "header_format": hf,
+        "filename": filename,
+        "mime_type": mime,
+        "size": len(content),
+        "status": "uploaded",
+        "template_name": None,
+        "language": None,
+        "created_at": iso(now_utc()),
+        "updated_at": iso(now_utc()),
+    }
+    await db.wa_template_media.insert_one(media_doc)
+
+    await audit("wa_template_header_uploaded", "wa_template_media", media_id, user,
+                {"format": hf, "mime_type": mime, "size": len(content),
+                 "gridfs_id": str(gridfs_id)})
+    return {
+        "ok": True,
+        "media_id": media_id,
+        "gridfs_id": str(gridfs_id),
+        "preview_url": f"/api/media/{gridfs_id}",
+        "header_handle": result["header_handle"],
+        "filename": filename,
+        "mime_type": mime,
+        "size": len(content),
+    }
+
+
+@api.get("/whatsapp/templates/header-media")
+async def list_wa_template_header_media(
+    header_format: Optional[str] = None,
+    limit: int = 100,
+    user: dict = Depends(require_roles("super_admin", "admin")),
+):
+    """List template-header assets persisted in GridFS for preview/reuse."""
+    q: Dict[str, Any] = {"company_id": user.get("company_id")}
+    if header_format:
+        q["header_format"] = header_format.strip().upper()
+    rows = await db.wa_template_media.find(q, {"_id": 0, "header_handle": 0}).sort("created_at", -1).limit(min(max(limit, 1), 500)).to_list(length=min(max(limit, 1), 500))
+    for row in rows:
+        if row.get("gridfs_id"):
+            row["preview_url"] = f"/api/media/{row['gridfs_id']}"
+    return {"ok": True, "media": rows, "count": len(rows)}
+
+
 @api.post("/whatsapp/templates")
 async def create_wa_template(body: WATemplateIn,
                              user: dict = Depends(require_roles("super_admin", "admin"))):
@@ -4377,6 +4736,22 @@ async def create_wa_template(body: WATemplateIn,
         "language": body.language.strip() or "en_US",
         "components": components,
     }
+
+    # Validate the local GridFS media reference BEFORE creating anything on Meta.
+    # This prevents a forged/mismatched media id from producing a Meta template
+    # that the console cannot later preview correctly.
+    linked_media = None
+    media_filter = None
+    if body.header_media_id:
+        media_filter = {"id": body.header_media_id, "company_id": user.get("company_id")}
+        linked_media = await db.wa_template_media.find_one(media_filter, {"_id": 0})
+        if not linked_media:
+            raise HTTPException(400, "Uploaded template header media was not found")
+        if linked_media.get("waba_id") and linked_media.get("waba_id") != creds.get("waba_id"):
+            raise HTTPException(403, "Template header media belongs to another WhatsApp Business Account")
+        if body.header_example and linked_media.get("header_handle") != body.header_example:
+            raise HTTPException(400, "Template header media reference does not match the uploaded Meta handle")
+
     result = await meta_wa.create_message_template(
         creds["access_token"], creds["waba_id"], payload, creds["graph_version"])
     if not result["ok"]:
@@ -4394,8 +4769,37 @@ async def create_wa_template(body: WATemplateIn,
             "fbtrace_id": result.get("fbtrace_id"),
         }
         raise HTTPException(status_code=result.get("http_status") or 400, detail=detail)
+    # Link the persisted GridFS asset to this Meta template after successful creation.
+    if linked_media and media_filter:
+        await db.wa_template_media.update_one(media_filter, {"$set": {
+            "template_name": payload["name"],
+            "language": payload["language"],
+            "waba_id": creds.get("waba_id"),
+            "meta_template_id": result.get("id"),
+            "meta_template_status": result.get("status", "PENDING"),
+            "status": "linked",
+            "updated_at": iso(now_utc()),
+        }})
+        # Mirror the link into GridFS file metadata as well, so the binary itself
+        # remains discoverable even without the companion metadata collection.
+        try:
+            from bson import ObjectId
+            await db["wa_media.files"].update_one(
+                {"_id": ObjectId(linked_media["gridfs_id"])},
+                {"$set": {
+                    "metadata.template_name": payload["name"],
+                    "metadata.language": payload["language"],
+                    "metadata.waba_id": creds.get("waba_id"),
+                    "metadata.meta_template_id": result.get("id"),
+                    "metadata.template_media_status": "linked",
+                }},
+            )
+        except Exception as e:
+            log.warning("Could not enrich GridFS template-media metadata: %s", e)
+
     await audit("wa_template_created", "wa_template", result.get("id") or payload["name"], user,
-                {"name": payload["name"], "category": payload["category"], "language": payload["language"]})
+                {"name": payload["name"], "category": payload["category"], "language": payload["language"],
+                 "header_media_id": body.header_media_id})
     return {"ok": True, "id": result.get("id"), "status": result.get("status", "PENDING"),
             "name": payload["name"], "language": payload["language"]}
 
@@ -4408,6 +4812,10 @@ async def delete_wa_template(name: str,
         creds["access_token"], creds["waba_id"], name.strip(), creds["graph_version"])
     if not result["ok"]:
         raise HTTPException(400, result["error"])
+    await db.wa_template_media.update_many(
+        {"company_id": user.get("company_id"), "waba_id": creds.get("waba_id"), "template_name": name.strip().lower()},
+        {"$set": {"status": "template_deleted", "updated_at": iso(now_utc())}},
+    )
     await audit("wa_template_deleted", "wa_template", name, user)
     return {"ok": True}
 
@@ -5126,10 +5534,16 @@ async def whatsapp_send_media(
 
 
 @api.get("/media/{gridfs_id}")
-async def get_media(gridfs_id: str, user: dict = Depends(current_user)):
-    """Stream a media file from GridFS. Enforces company scope."""
+async def get_media(gridfs_id: str, request: Request, user: dict = Depends(current_user)):
+    """Stream GridFS media with tenant scoping and HTTP Range support.
+
+    Range responses make saved videos seekable/playable and allow browser PDF
+    viewers to request only the byte ranges they need.
+    """
     from bson import ObjectId
     from fastapi.responses import StreamingResponse
+    from urllib.parse import quote
+
     try:
         oid = ObjectId(gridfs_id)
     except Exception:
@@ -5138,21 +5552,74 @@ async def get_media(gridfs_id: str, user: dict = Depends(current_user)):
         stream = await media_fs.open_download_stream(oid)
     except Exception:
         raise HTTPException(404, "Media not found")
+
     meta = getattr(stream, "metadata", None) or {}
-    # Scope: SA can access anything; tenant users only own company_id
     if user.get("company_id") and meta.get("company_id") != user["company_id"]:
         raise HTTPException(403, "Media belongs to another tenant")
-    mime = meta.get("mime_type") or "application/octet-stream"
 
-    async def _iter():
+    mime = meta.get("mime_type") or "application/octet-stream"
+    filename = getattr(stream, "filename", None) or meta.get("filename") or "media"
+    total = int(getattr(stream, "length", 0) or meta.get("size") or 0)
+    range_header = (request.headers.get("range") or "").strip()
+
+    base_headers = {
+        "Cache-Control": "private, max-age=3600",
+        "Accept-Ranges": "bytes",
+        "Content-Disposition": f"inline; filename*=UTF-8''{quote(str(filename))}",
+    }
+
+    async def _iter_full():
         while True:
-            chunk = await stream.readchunk()
+            chunk = await stream.read(256 * 1024)
             if not chunk:
                 break
             yield chunk
 
-    headers = {"Cache-Control": "private, max-age=3600"}
-    return StreamingResponse(_iter(), media_type=mime, headers=headers)
+    if not range_header or total <= 0:
+        if total > 0:
+            base_headers["Content-Length"] = str(total)
+        return StreamingResponse(_iter_full(), media_type=mime, headers=base_headers)
+
+    # Support a single RFC 7233 bytes range, which is what HTML5 video/PDF
+    # viewers normally request. Invalid ranges return 416 with the total size.
+    try:
+        unit, value = range_header.split("=", 1)
+        if unit.lower() != "bytes" or "," in value:
+            raise ValueError("unsupported range")
+        start_s, end_s = value.split("-", 1)
+        if start_s == "":
+            suffix_len = int(end_s)
+            if suffix_len <= 0:
+                raise ValueError("bad suffix")
+            start_byte = max(total - suffix_len, 0)
+            end_byte = total - 1
+        else:
+            start_byte = int(start_s)
+            end_byte = int(end_s) if end_s else total - 1
+        if start_byte < 0 or start_byte >= total or end_byte < start_byte:
+            raise ValueError("out of range")
+        end_byte = min(end_byte, total - 1)
+    except Exception:
+        raise HTTPException(416, "Requested Range Not Satisfiable", headers={"Content-Range": f"bytes */{total}"})
+
+    seek_result = stream.seek(start_byte)
+    if hasattr(seek_result, "__await__"):
+        await seek_result
+    remaining = end_byte - start_byte + 1
+
+    async def _iter_range():
+        nonlocal remaining
+        while remaining > 0:
+            chunk = await stream.read(min(256 * 1024, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+            yield chunk
+
+    headers = dict(base_headers)
+    headers["Content-Range"] = f"bytes {start_byte}-{end_byte}/{total}"
+    headers["Content-Length"] = str(end_byte - start_byte + 1)
+    return StreamingResponse(_iter_range(), status_code=206, media_type=mime, headers=headers)
 
 
 # ─────────── Per-tenant Meta WhatsApp webhook ───────────

@@ -28,6 +28,7 @@ export default function TemplateBuilderDialog({ open, onOpenChange, onCreated })
   const [headerFormat, setHeaderFormat] = useState("");
   const [headerText, setHeaderText] = useState("");
   const [headerExample, setHeaderExample] = useState("");
+  const [headerFile, setHeaderFile] = useState(null);
   const [bodyText, setBodyText] = useState("");
   const [bodyExamples, setBodyExamples] = useState([]);
   const [footerText, setFooterText] = useState("");
@@ -59,7 +60,7 @@ export default function TemplateBuilderDialog({ open, onOpenChange, onCreated })
 
   const reset = () => {
     setName(""); setCategory("UTILITY"); setLanguage("en_US");
-    setHeaderFormat(""); setHeaderText(""); setHeaderExample("");
+    setHeaderFormat(""); setHeaderText(""); setHeaderExample(""); setHeaderFile(null);
     setBodyText(""); setBodyExamples([]); setFooterText(""); setButtons([]);
     setMetaError(null);
   };
@@ -68,13 +69,30 @@ export default function TemplateBuilderDialog({ open, onOpenChange, onCreated })
     const nm = name.trim().toLowerCase().replace(/[^a-z0-9_]/g, "_");
     if (!nm) { toast.error("Template name required (lowercase snake_case)"); return; }
     if (!bodyText.trim()) { toast.error("Body text required"); return; }
+    const isMediaHeader = ["IMAGE", "VIDEO", "DOCUMENT"].includes(headerFormat);
+    if (isMediaHeader && !headerFile) {
+      toast.error(`Please select a ${headerFormat.toLowerCase()} sample file`);
+      return;
+    }
     setSaving(true); setMetaError(null);
     try {
+      let resolvedHeaderExample = headerFormat === "TEXT" ? headerExample : null;
+      let resolvedHeaderMediaId = null;
+      if (isMediaHeader) {
+        const form = new FormData();
+        form.append("file", headerFile);
+        form.append("header_format", headerFormat);
+        const upload = await api.post("/whatsapp/templates/header-media", form);
+        resolvedHeaderExample = upload.data.header_handle;
+        resolvedHeaderMediaId = upload.data.media_id || null;
+      }
+
       const payload = {
         name: nm, category, language,
         header_format: headerFormat || null,
         header_text: headerFormat === "TEXT" ? headerText : null,
-        header_example: headerFormat ? headerExample : null,
+        header_example: resolvedHeaderExample,
+        header_media_id: isMediaHeader ? resolvedHeaderMediaId : null,
         body_text: bodyText,
         body_examples: bodyExamples.length ? bodyExamples : null,
         footer_text: footerText || null,
@@ -145,15 +163,33 @@ export default function TemplateBuilderDialog({ open, onOpenChange, onCreated })
 
           <div className="border-t pt-3 space-y-2">
             <Label className="text-xs font-semibold">HEADER (optional)</Label>
-            <select value={headerFormat} onChange={e => setHeaderFormat(e.target.value)} className="w-full h-9 rounded-sm border bg-background px-3 text-sm" data-testid="tb-header-format-select">
+            <select value={headerFormat} onChange={e => {
+              setHeaderFormat(e.target.value);
+              setHeaderExample("");
+              setHeaderFile(null);
+            }} className="w-full h-9 rounded-sm border bg-background px-3 text-sm" data-testid="tb-header-format-select">
               {HEADER_FORMATS.map(f => <option key={f.v} value={f.v}>{f.label}</option>)}
             </select>
             {headerFormat === "TEXT" && (
-              <Input value={headerText} onChange={e => setHeaderText(e.target.value)} placeholder="Order Shipped" className="rounded-sm" data-testid="tb-header-text-input" />
+              <>
+                <Input value={headerText} onChange={e => setHeaderText(e.target.value)} placeholder="Order Shipped" className="rounded-sm" data-testid="tb-header-text-input" />
+                <Input value={headerExample} onChange={e => setHeaderExample(e.target.value)}
+                  placeholder="Sample value for {{1}} in header (if any)" className="rounded-sm" data-testid="tb-header-example-input" />
+              </>
             )}
-            {headerFormat && (
-              <Input value={headerExample} onChange={e => setHeaderExample(e.target.value)}
-                placeholder={headerFormat === "TEXT" ? "Sample value for {{1}} in header (if any)" : "Public sample media URL"} className="rounded-sm" data-testid="tb-header-example-input" />
+            {["IMAGE", "VIDEO", "DOCUMENT"].includes(headerFormat) && (
+              <div className="space-y-1.5">
+                <Input
+                  type="file"
+                  accept={headerFormat === "IMAGE" ? "image/*" : headerFormat === "VIDEO" ? "video/*" : ".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,application/pdf"}
+                  onChange={e => setHeaderFile(e.target.files?.[0] || null)}
+                  className="rounded-sm cursor-pointer"
+                  data-testid="tb-header-file-input"
+                />
+                <div className="text-[10px] text-muted-foreground">
+                  Choose a local {headerFormat.toLowerCase()} file. On submit it is saved permanently in MongoDB GridFS for preview and also uploaded to Meta for template approval.
+                </div>
+              </div>
             )}
           </div>
 

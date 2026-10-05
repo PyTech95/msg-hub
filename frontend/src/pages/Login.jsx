@@ -13,8 +13,8 @@ const MSGHUB_LITE = process.env.REACT_APP_MSGHUB_LITE === "true";
 export default function Login() {
   const { user, login } = useAuth();
   const nav = useNavigate();
-  const [email, setEmail] = useState("admin@cpaas.io");
-  const [password, setPassword] = useState("Admin@12345");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
   const [otp, setOtp] = useState("");
   const [otpRequired, setOtpRequired] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -109,7 +109,7 @@ export default function Login() {
               ))}
             </div>
           </div>
-          <div className="text-[10px] uppercase tracking-[0.15em] text-zinc-500">© 2026 {MSGHUB_LITE ? "Msg Hub" : "tezsandesh.digital"} · Demo Build</div>
+          <div className="text-[10px] uppercase tracking-[0.15em] text-zinc-500">© 2026 {MSGHUB_LITE ? "Msg Hub" : "tezsandesh.digital"}</div>
         </div>
       </div>
 
@@ -148,11 +148,6 @@ export default function Login() {
               </Button>
               <div className="flex justify-end">
                 <Link to="/forgot-password" className="text-xs text-muted-foreground hover:text-foreground" data-testid="forgot-password-link">Forgot password?</Link>
-              </div>
-              <div className="text-xs text-muted-foreground border border-dashed border-border rounded-sm p-3">
-                <div className="font-semibold mb-1">Demo credentials</div>
-                <div className="font-mono">admin@cpaas.io · Admin@12345</div>
-                <div className="font-mono">agent@cpaas.io · Agent@12345</div>
               </div>
             </form>
           </CardContent>

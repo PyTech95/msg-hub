@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
-import api from "@/lib/api";
+import api, { API } from "@/lib/api";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -38,12 +38,17 @@ function TemplatePreviewModal({ open, onOpenChange, template }) {
 
   const headerFormat = header ? (header.format || "TEXT").toUpperCase() : "NONE";
   const headerText = header?.text || "";
-  const headerMediaUrl =
-    header?.example?.header_handle?.[0] ||
-    header?.example?.header_url?.[0] ||
-    header?.header_url ||
-    "";
-  const headerMediaFilename = header?.example?.header_filename || "attachment";
+  const localHeaderMedia = template.header_media || null;
+  const apiOrigin = API.endsWith("/api") ? API.slice(0, -4) : "";
+  const localPreviewPath = localHeaderMedia?.preview_url || "";
+  // Meta header_handle is NOT a browser-viewable URL. Use our authenticated
+  // GridFS stream for assets uploaded through this console.
+  const headerMediaUrl = localPreviewPath
+    ? `${apiOrigin}${localPreviewPath}`
+    : (header?.example?.header_url?.[0] || header?.header_url || "");
+  const headerMediaFilename = localHeaderMedia?.filename || header?.example?.header_filename || "attachment";
+  const headerMediaMime = (localHeaderMedia?.mime_type || "").toLowerCase();
+  const headerMediaIsPdf = headerMediaMime === "application/pdf" || headerMediaFilename.toLowerCase().endsWith(".pdf");
 
   const bodyText = body?.text || template.body_preview || "";
   const footerText = footer?.text || "";
@@ -186,16 +191,39 @@ function TemplatePreviewModal({ open, onOpenChange, template }) {
                     )
                   )}
                   {headerFormat === "DOCUMENT" && (
-                    <div className="flex items-center gap-2 p-2 mb-1.5 border rounded-sm bg-zinc-50">
-                      <FileText className="h-6 w-6 text-red-500 shrink-0" />
-                      <div className="min-w-0 flex-1">
-                        <div className="text-[11px] font-semibold truncate">{headerMediaFilename}</div>
-                        <div className="text-[9px] text-muted-foreground">Document</div>
-                      </div>
-                      {headerMediaUrl && (
-                        <a href={headerMediaUrl} target="_blank" rel="noreferrer" className="text-[10px] text-blue-600 hover:underline flex items-center gap-0.5">
-                          View <ExternalLink className="h-2.5 w-2.5" />
-                        </a>
+                    <div className="mb-1.5">
+                      {headerMediaUrl && headerMediaIsPdf ? (
+                        <div className="rounded-sm border bg-zinc-50 overflow-hidden">
+                          <iframe
+                            src={headerMediaUrl}
+                            title={headerMediaFilename}
+                            className="w-full border-0"
+                            style={{ height: 170 }}
+                          />
+                          <div className="flex items-center gap-2 p-2 border-t">
+                            <FileText className="h-5 w-5 text-red-500 shrink-0" />
+                            <div className="min-w-0 flex-1">
+                              <div className="text-[10px] font-semibold truncate">{headerMediaFilename}</div>
+                              <div className="text-[9px] text-muted-foreground">PDF document</div>
+                            </div>
+                            <a href={headerMediaUrl} target="_blank" rel="noreferrer" className="text-[10px] text-blue-600 hover:underline flex items-center gap-0.5">
+                              Open <ExternalLink className="h-2.5 w-2.5" />
+                            </a>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="flex items-center gap-2 p-2 border rounded-sm bg-zinc-50">
+                          <FileText className="h-6 w-6 text-red-500 shrink-0" />
+                          <div className="min-w-0 flex-1">
+                            <div className="text-[11px] font-semibold truncate">{headerMediaFilename}</div>
+                            <div className="text-[9px] text-muted-foreground">Document</div>
+                          </div>
+                          {headerMediaUrl && (
+                            <a href={headerMediaUrl} target="_blank" rel="noreferrer" className="text-[10px] text-blue-600 hover:underline flex items-center gap-0.5">
+                              View <ExternalLink className="h-2.5 w-2.5" />
+                            </a>
+                          )}
+                        </div>
                       )}
                     </div>
                   )}

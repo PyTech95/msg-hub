@@ -41,7 +41,7 @@ def _clean_number(to: str) -> str:
 
 
 def _demo_mode() -> bool:
-    return (os.environ.get("DEMO_MODE") or "true").strip().lower() == "true"
+    return (os.environ.get("DEMO_MODE") or "false").strip().lower() == "true"
 
 
 def _mock_or_fail() -> Dict[str, Any]:
@@ -137,6 +137,69 @@ async def create_message_template(access_token: str, waba_id: str, payload: Dict
                 "category": data.get("category")}
     except Exception as e:
         return {"ok": False, "error": str(e)}
+
+
+async def upload_template_header_sample(access_token: str, app_id: str, file_bytes: bytes,
+                                        filename: str, mime_type: str,
+                                        graph_version: str = "v22.0") -> Dict[str, Any]:
+    """Upload a local IMAGE/VIDEO/DOCUMENT sample for WhatsApp template review.
+
+    Meta template creation expects a resumable-upload ``header_handle``. This is
+    different from the numeric media_id returned by the phone-number /media
+    endpoint used when sending messages.
+    """
+    if not app_id:
+        return {"ok": False, "header_handle": None, "error": "Meta App ID is not configured"}
+    if not file_bytes:
+        return {"ok": False, "header_handle": None, "error": "Uploaded file is empty"}
+
+    session_url = f"{GRAPH_BASE}/{graph_version}/{app_id}/uploads"
+    params = {
+        "file_length": len(file_bytes),
+        "file_type": mime_type or "application/octet-stream",
+        "file_name": filename or "template-header",
+    }
+    auth = {"Authorization": f"Bearer {access_token}"}
+
+    try:
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            session_resp = await client.post(session_url, params=params, headers=auth)
+            session_data = session_resp.json() if session_resp.content else {}
+            if session_resp.status_code >= 400:
+                err = (session_data.get("error") or {}).get("message") if isinstance(session_data, dict) else None
+                return {"ok": False, "header_handle": None,
+                        "error": err or session_resp.text or "Could not create Meta upload session"}
+
+            upload_id = (session_data or {}).get("id")
+            if not upload_id:
+                return {"ok": False, "header_handle": None,
+                        "error": "Meta upload session did not return an upload id"}
+
+            # The upload id can itself contain a ?sig= query component; append it
+            # exactly as Meta returns it rather than URL-encoding the whole value.
+            upload_url = f"{GRAPH_BASE}/{graph_version}/{upload_id}"
+            upload_resp = await client.post(
+                upload_url,
+                content=file_bytes,
+                headers={
+                    **auth,
+                    "file_offset": "0",
+                    "Content-Type": mime_type or "application/octet-stream",
+                },
+            )
+            upload_data = upload_resp.json() if upload_resp.content else {}
+            if upload_resp.status_code >= 400:
+                err = (upload_data.get("error") or {}).get("message") if isinstance(upload_data, dict) else None
+                return {"ok": False, "header_handle": None,
+                        "error": err or upload_resp.text or "Meta file upload failed"}
+
+            handle = (upload_data or {}).get("h")
+            if not handle:
+                return {"ok": False, "header_handle": None,
+                        "error": "Meta upload completed but no header handle was returned"}
+            return {"ok": True, "header_handle": str(handle), "error": None}
+    except Exception as e:
+        return {"ok": False, "header_handle": None, "error": str(e)}
 
 
 async def upload_media(creds: Dict[str, str], file_bytes: bytes,
