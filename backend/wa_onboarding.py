@@ -5,12 +5,16 @@ Wired into the main app via `build_wa_onboarding_router()` from server.py.
 What it does
   A client opens Meta's hosted onboarding link and shares their WhatsApp
   Business Account (WABA) with our Meta app. Meta then sends our webhook an
-  `account_update` event with `event = PARTNER_ADDED`. From there this module:
+  `account_update` event with `event = PARTNER_APP_INSTALLED` (what this app has
+  received for every real signup) or `PARTNER_ADDED` (what Meta's hosted-signup
+  guide names, and what coexistence signups send). From there this module:
 
     1. gets the client's business token   POST /{owner_business_id}/system_user_access_tokens
     2. reads the client's phone numbers   GET  /{waba_id}/phone_numbers
     3. subscribes our app to the WABA     POST /{waba_id}/subscribed_apps
     4. registers each number for Cloud API POST /{phone_number_id}/register
+       (skipped for a number that is already on Cloud API or that is also live
+       in the WhatsApp Business app, i.e. coexistence)
     5. stores the account (token and PIN encrypted) in `wa_onboarding_accounts`
     6. attaches it to a company by writing `company_whatsapp_configs` rows,
        which is what the rest of the app already sends and receives with.
@@ -36,6 +40,8 @@ Environment
                               (optional when the frontend build already has
                               REACT_APP_META_EMBEDDED_SIGNUP_URL)
   FB_APP_SECRET               app secret (falls back to WHATSAPP_APP_SECRET)
+  FB_APP_ID                   optional; when set, PARTNER_APP_INSTALLED events for
+                              another app id are ignored
   META_SYSTEM_TOKEN           optional; otherwise the platform Meta WhatsApp token is used
   FB_GRAPH_VERSION            optional; falls back to GRAPH_API_VERSION, then v22.0
   WA_ONBOARDING_AUTO_ASSIGN   optional; set to "false" to make every assignment manual
@@ -66,6 +72,10 @@ SOURCE = "hosted_embedded_signup"
 INTENT_TTL_HOURS = 24
 PROCESSING_STALE_MINUTES = 10
 DONE_STATUSES = ("unassigned", "assigned")
+# account_update events that mean "a client has just shared an account with us".
+# MM_LITE_TERMS_SIGNED also carries waba_info, but Meta repeats it for every
+# account of the client's portfolio, so it is not a signup signal.
+ONBOARDING_EVENTS = ("PARTNER_APP_INSTALLED", "PARTNER_ADDED")
 
 
 # ═══════════════ Pydantic models (module-level for FastAPI + Pydantic v2) ═══════════════
@@ -103,6 +113,10 @@ def _env(*names: str) -> str:
 
 def app_secret() -> str:
     return _env("FB_APP_SECRET", "FACEBOOK_APP_SECRET", "WHATSAPP_APP_SECRET")
+
+
+def app_id() -> str:
+    return _env("FB_APP_ID", "FACEBOOK_APP_ID")
 
 
 def graph_version() -> str:
@@ -182,6 +196,10 @@ class GraphClient:
             err = (data or {}).get("error") or {}
             message = err.get("message") or f"HTTP {resp.status_code}"
             code = err.get("code")
+            # error_user_msg is Meta's plain-language reason; "Invalid parameter" alone says nothing.
+            detail = str(err.get("error_user_msg") or "").strip()
+            if detail and detail != message:
+                message = f"{message} ({detail})"
             raise GraphError(f"Meta error{f' {code}' if code else ''}: {message}")
         return data if isinstance(data, dict) else {}
 
@@ -224,6 +242,7 @@ def build_wa_onboarding_router(
                     "registered": bool(n.get("registered")),
                     "register_error": n.get("register_error") or "",
                     "pin_set": bool(n.get("two_step_pin")),
+                    "on_business_app": bool(n.get("on_business_app")),
                 }
                 for n in (doc.get("numbers") or [])
             ],
@@ -254,6 +273,15 @@ def build_wa_onboarding_router(
         return await db.wa_onboarding_accounts.find_one({"waba_id": waba_id}, {"_id": 0})
 
     # ─────────── the Graph steps ───────────
+
+    async def _on_business_app(phone_number_id: str, business_token: str) -> bool:
+        """True when Meta says the number is also live in the WhatsApp Business app."""
+        try:
+            info = await graph.call("GET", phone_number_id, business_token,
+                                    params={"fields": "is_on_biz_app,platform_type"})
+        except GraphError:
+            return False  # field not available for this number: treat as a standard signup
+        return bool(info.get("is_on_biz_app")) or str(info.get("platform_type") or "").upper() == "CLOUD_API"
 
     async def _run_graph_steps(waba_id: str, owner_business_id: str) -> Dict[str, Any]:
         system_token = (await get_platform_token() or "").strip()
@@ -298,6 +326,11 @@ def build_wa_onboarding_router(
             }
             if str(n.get("platform_type") or "").upper() == "CLOUD_API":
                 entry["registered"] = True  # already on Cloud API; keep its existing PIN
+            elif n.get("is_on_biz_app") or await _on_business_app(pnid, business_token):
+                # Coexistence: the number stays live in the WhatsApp Business app and Meta
+                # has already registered it. Registering it again would log the app out.
+                entry["registered"] = True
+                entry["on_business_app"] = True
             else:
                 pin = f"{secrets.randbelow(10 ** 6):06d}"
                 try:
@@ -322,15 +355,23 @@ def build_wa_onboarding_router(
     async def _write_company_configs(account: Dict[str, Any], company_id: str, actor_email: str) -> List[str]:
         """Create or refresh the `company_whatsapp_configs` rows the app sends with."""
         now = _iso(_now())
-        has_primary = await db.company_whatsapp_configs.find_one(
-            {"company_id": company_id, "is_primary": True}, {"_id": 0, "id": 1})
+        pnids = [n["phone_number_id"] for n in account.get("numbers") or []]
+        primary = await db.company_whatsapp_configs.find_one(
+            {"company_id": company_id, "is_primary": True},
+            {"_id": 0, "phone_number_id": 1, "onboarded_via": 1})
+        # A number the client has just connected through Meta becomes the company's
+        # sender even when a hand-typed primary exists: those rows are usually stale
+        # (wrong ids, deleted account). The old row is kept, only demoted.
+        take_over = (bool(primary) and primary.get("onboarded_via") != SOURCE
+                     and primary.get("phone_number_id") not in pnids)
+        has_primary = bool(primary) and not take_over
         written: List[str] = []
         for n in account.get("numbers") or []:
             pnid = n["phone_number_id"]
             existing = await db.company_whatsapp_configs.find_one(
                 {"company_id": company_id, "phone_number_id": pnid}, {"_id": 0})
             is_primary = bool(existing and existing.get("is_primary"))
-            if not existing and not has_primary and not written:
+            if not has_primary and not written:
                 is_primary = True
             doc = {
                 "company_id": company_id,
@@ -358,6 +399,10 @@ def build_wa_onboarding_router(
                  "$setOnInsert": {"id": str(uuid.uuid4()), "created_at": now, "created_by": actor_email}},
                 upsert=True)
             written.append(pnid)
+        if take_over and written:
+            await db.company_whatsapp_configs.update_many(
+                {"company_id": company_id, "is_primary": True, "phone_number_id": {"$ne": written[0]}},
+                {"$set": {"is_primary": False, "updated_at": now}})
         return written
 
     async def assign_account(waba_id: str, company_id: str, actor: Optional[dict] = None,
@@ -508,19 +553,26 @@ def build_wa_onboarding_router(
     async def handle_account_update(value: Dict[str, Any], *, raw_body: bytes = b"",
                                     signature: str = "") -> Optional[str]:
         """Called by the Meta webhook for `field == "account_update"`.
-        Starts onboarding in the background for PARTNER_ADDED and returns the WABA id."""
-        if str((value or {}).get("event") or "").upper() != "PARTNER_ADDED":
+        Starts onboarding in the background when a client has shared an account
+        (see ONBOARDING_EVENTS) and returns the WABA id."""
+        event = str((value or {}).get("event") or "").upper()
+        if event not in ONBOARDING_EVENTS:
             return None
         if not signature_valid(app_secret(), raw_body, signature):
-            log.warning("wa onboarding: PARTNER_ADDED ignored, webhook signature missing or invalid "
-                        "(is FB_APP_SECRET set to this app's secret?)")
+            log.warning("wa onboarding: %s ignored, webhook signature missing or invalid "
+                        "(is FB_APP_SECRET set to this app's secret?)", event)
             return None
         info = (value or {}).get("waba_info") or {}
         waba_id = str(info.get("waba_id") or "").strip()
         owner_business_id = str(info.get("owner_business_id") or "").strip()
         if not waba_id or not owner_business_id:
-            log.warning("wa onboarding: PARTNER_ADDED without waba_id/owner_business_id")
+            log.warning("wa onboarding: %s without waba_id/owner_business_id", event)
             return None
+        partner_app = str(info.get("partner_app_id") or "").strip()
+        if partner_app and app_id() and partner_app != app_id():
+            log.info("wa onboarding: %s is for app %s, not ours; ignored", event, partner_app)
+            return None
+        log.info("wa onboarding: %s received for account %s", event, waba_id)
         task = asyncio.create_task(_safe_onboard(waba_id, owner_business_id))
         background_tasks.add(task)
         task.add_done_callback(background_tasks.discard)

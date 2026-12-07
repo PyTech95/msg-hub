@@ -61,7 +61,7 @@ Existing Meta templates created before this update do not automatically have a l
 ## WhatsApp client onboarding through Meta's hosted link (Tech Provider)
 
 - `backend/wa_onboarding.py` (new)
-  - Handles Meta's `account_update` webhook event `PARTNER_ADDED`, which Meta sends when a client finishes the hosted onboarding link.
+  - Handles Meta's `account_update` webhook events `PARTNER_APP_INSTALLED` and `PARTNER_ADDED`, which Meta sends when a client finishes the hosted onboarding link.
   - Fetches the client's business token and phone numbers, subscribes the app to the client's WABA, registers each number, and stores the account in `wa_onboarding_accounts` (token and PIN encrypted).
   - Attaches the account to a company by writing `company_whatsapp_configs` rows, so sending, inbound routing, templates and the wallet work unchanged.
   - New endpoints under `/api/whatsapp/onboarding/*` for Company Admins (start, status) and the Super Admin (list, assign, re-run, fetch by ids).
@@ -73,6 +73,14 @@ Existing Meta templates created before this update do not automatically have a l
 - `frontend/src/components/WaOnboardingAccounts.jsx` (new)
   - Super Admin list of accounts connected through Meta, with assign, move and re-run.
 - `backend/tests/test_wa_onboarding_unit.py` (new)
-  - 31 unit tests with an in-memory database and a fake Graph API.
+  - 41 unit tests with an in-memory database and a fake Graph API.
+
+### Fixes after the first run against Meta (7 Dec 2026)
+
+- Onboarding now starts on `PARTNER_APP_INSTALLED`, the event Meta actually sends this app for a client signup. It only listened for `PARTNER_ADDED` before, so a finished signup was ignored.
+- A number that is also live in the WhatsApp Business app (coexistence) is no longer sent to `/register`.
+- A number connected through Meta becomes the company's primary number when the existing primary was typed in by hand. The hand-typed row is kept, not deleted.
+- A failed step now shows Meta's plain-language reason, not only "Invalid parameter".
+- Backend only. No frontend rebuild is needed.
 
 See `WHATSAPP_ONBOARDING.md` for setup and testing.

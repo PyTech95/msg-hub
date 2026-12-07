@@ -3550,7 +3550,7 @@ async def meta_whatsapp_webhook(request: _FRequest):
         for change in entry.get("changes", []) or []:
             if change.get("field") == "account_update":
                 # Tech Provider onboarding: a client finished Meta's hosted signup link
-                # (event PARTNER_ADDED). Handled in wa_onboarding.py, in the background.
+                # (event PARTNER_APP_INSTALLED or PARTNER_ADDED). Handled in wa_onboarding.py, in the background.
                 try:
                     await wa_onboarding_handle_account_update(
                         change.get("value") or {}, raw_body=raw,
@@ -6542,7 +6542,7 @@ app.include_router(build_otp_admin_router(
 
 # ───────────────────────── WhatsApp client onboarding (Tech Provider) ──────────
 # A client finishes Meta's hosted signup link -> Meta sends `account_update`
-# (PARTNER_ADDED) to /api/webhook/whatsapp -> wa_onboarding.py fetches the
+# (PARTNER_APP_INSTALLED / PARTNER_ADDED) to /api/webhook/whatsapp -> wa_onboarding.py fetches the
 # client's token and numbers, subscribes + registers them, and attaches the
 # account to a company (company_whatsapp_configs).
 from wa_onboarding import build_wa_onboarding_router

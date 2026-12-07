@@ -10,14 +10,20 @@ number becomes usable inside their company in TezSandesh.
    to connect, and clicks **Connect WhatsApp with Meta**. The backend records
    this as a pending intent and Meta's page opens in a new tab.
 2. The client finishes Meta's page with their own Facebook account.
-3. Meta sends `account_update` with `event: PARTNER_ADDED` to
-   `/api/webhook/whatsapp`. It carries the client's WABA ID and business
-   portfolio ID.
+3. Meta sends `account_update` with `event: PARTNER_APP_INSTALLED` to
+   `/api/webhook/whatsapp`. It carries the client's WABA ID (Meta now calls it
+   the Messaging account ID) and business portfolio ID. `PARTNER_ADDED`, which
+   Meta's hosted-signup guide names and coexistence signups send, is handled
+   the same way. `MM_LITE_TERMS_SIGNED` is ignored: Meta repeats it for every
+   account of the client's portfolio.
 4. `backend/wa_onboarding.py` then calls Meta, in this order:
    - `POST /{owner_business_id}/system_user_access_tokens` to get the client's business token
    - `GET /{waba_id}/phone_numbers`
    - `POST /{waba_id}/subscribed_apps`
-   - `POST /{phone_number_id}/register` with a random 6-digit PIN
+   - `POST /{phone_number_id}/register` with a random 6-digit PIN. Skipped
+     when the number is already on Cloud API, or is also live in the WhatsApp
+     Business app (coexistence, `is_on_biz_app`): Meta has registered such a
+     number already and registering it again would log the app out.
 5. The account is saved in `wa_onboarding_accounts`. The token and PIN are
    encrypted when `SECRETS_KEK` is set.
 6. If one of the account's numbers matches exactly one company's pending
@@ -26,6 +32,10 @@ number becomes usable inside their company in TezSandesh.
 7. Attaching writes `company_whatsapp_configs` rows, so sending, inbound
    routing, templates and wallet debits work exactly as for manually added
    numbers.
+8. If the company's primary number was typed in by hand, the number that
+   arrived through Meta becomes the primary one. The hand-typed row is kept
+   and only loses its primary flag. A primary that itself came through Meta
+   is left alone.
 
 The webhook event is only acted on when its `X-Hub-Signature-256` matches the
 app secret. A replayed event does not call Meta again.
@@ -75,8 +85,23 @@ cd backend
 pytest tests/test_wa_onboarding_unit.py -n 0
 ```
 
-The tests use an in-memory database and a fake Graph API. The flow has not been
-run against Meta itself. Before the first real client, test it once with a
-sandbox account: App Dashboard → Partner Tools → Test integrations → Claim
-sandbox account, then open the onboarding link and choose the sandbox business
-and sandbox WhatsApp account.
+The tests use an in-memory database and a fake Graph API.
+
+## What was checked against Meta itself (7 Dec 2026)
+
+- The client-token call works with the platform's current system-user token.
+- With that client token, `GET /{waba_id}/phone_numbers` returns the number of
+  a real client account.
+- Every real signup this app has received arrived as `PARTNER_APP_INSTALLED`,
+  never as `PARTNER_ADDED`.
+
+A sandbox account (Partner Tools → Claim a sandbox account) cannot test this
+flow end to end. A sandbox signup only sends `MM_LITE_TERMS_SIGNED`, its client
+token carries no WhatsApp permission, and Meta answers "This API is not
+supported for this WhatsApp Business Account" for the account calls. The
+subscribe and register calls have therefore not run against Meta yet; the
+first real client signup is their first live run. If it stops part-way, the
+account shows as **Failed** with Meta's reason and **Re-run** repeats it.
+
+Meta gives a client 14 days after the signup to have the number registered.
+After that the client has to go through the signup link again.
