@@ -47,9 +47,11 @@ class FakeGraph:
                          "verified_name": "Acme Store", "quality_rating": "GREEN",
                          "platform_type": "NOT_APPLICABLE"}]
         self.fail = {}  # path suffix -> error message
+        self.details = {}  # phone number id -> what GET /{id} returns
 
     async def call(self, method, path, token, *, form=None, json=None, params=None):
-        self.calls.append({"method": method, "path": path, "token": token, "form": form, "json": json})
+        self.calls.append({"method": method, "path": path, "token": token, "form": form,
+                           "json": json, "params": params})
         for suffix, message in self.fail.items():
             if path.endswith(suffix):
                 raise wo.GraphError(message)
@@ -57,6 +59,8 @@ class FakeGraph:
             return {"access_token": BUSINESS_TOKEN}
         if path.endswith("/phone_numbers"):
             return {"data": self.numbers}
+        if method == "GET" and "/" not in path:
+            return {"id": path, **self.details.get(path, {})}
         return {"success": True}
 
     def paths(self):
@@ -168,15 +172,17 @@ def test_signup_url_must_be_metas_onboarding_link(monkeypatch):
 
 # ───────────────────────── the onboarding job ─────────────────────────
 
-def test_onboard_runs_the_four_graph_calls_and_stores_unassigned(ctx):
+def test_onboard_runs_the_graph_calls_and_stores_unassigned(ctx):
     acc = ctx.run(ctx.router.onboard_waba(WABA, OWNER))
     assert ctx.graph.paths() == [
         f"POST {OWNER}/system_user_access_tokens",
         f"GET {WABA}/phone_numbers",
         f"POST {WABA}/subscribed_apps",
+        "GET 5551",  # is the number also live in the WhatsApp Business app?
         "POST 5551/register",
     ]
-    first, _, _, register = ctx.graph.calls
+    first, _, _, detail, register = ctx.graph.calls
+    assert detail["token"] == BUSINESS_TOKEN and "is_on_biz_app" in detail["params"]["fields"]
     assert first["token"] == SYSTEM_TOKEN
     assert first["form"] == {"appsecret_proof": wo.appsecret_proof(APP_SECRET, SYSTEM_TOKEN), "fetch_only": "true"}
     assert register["token"] == BUSINESS_TOKEN
@@ -203,6 +209,46 @@ def test_number_already_on_cloud_api_is_not_registered_again(ctx):
     acc = ctx.run(ctx.router.onboard_waba(WABA, OWNER))
     assert not any(p.endswith("/register") for p in ctx.graph.paths())
     assert acc["numbers"][0]["registered"] is True and acc["numbers"][0]["pin_set"] is False
+
+
+def test_number_live_in_the_business_app_is_not_registered(ctx):
+    # Coexistence: Meta has already registered the number; registering again would log the app out.
+    ctx.graph.details["5551"] = {"is_on_biz_app": True, "platform_type": "NOT_APPLICABLE"}
+    acc = ctx.run(ctx.router.onboard_waba(WABA, OWNER))
+    assert not any(p.endswith("/register") for p in ctx.graph.paths())
+    number = acc["numbers"][0]
+    assert number["registered"] is True and number["on_business_app"] is True and number["pin_set"] is False
+
+
+def test_business_app_flag_in_the_number_list_skips_the_extra_lookup(ctx):
+    ctx.graph.numbers[0]["is_on_biz_app"] = True
+    acc = ctx.run(ctx.router.onboard_waba(WABA, OWNER))
+    assert "GET 5551" not in ctx.graph.paths()
+    assert not any(p.endswith("/register") for p in ctx.graph.paths())
+    assert acc["numbers"][0]["on_business_app"] is True
+
+
+def test_number_is_still_registered_when_the_business_app_lookup_fails(ctx):
+    ctx.graph.fail["5551"] = "Meta error 100: nonexisting field (is_on_biz_app)"  # only GET 5551 ends this way
+    acc = ctx.run(ctx.router.onboard_waba(WABA, OWNER))
+    assert ctx.graph.paths()[-2:] == ["GET 5551", "POST 5551/register"]
+    assert acc["numbers"][0]["registered"] is True and acc["numbers"][0]["on_business_app"] is False
+
+
+def test_graph_error_carries_metas_plain_language_reason(monkeypatch):
+    import httpx
+
+    def handler(request):
+        return httpx.Response(400, json={"error": {
+            "message": "Invalid parameter", "code": 100, "error_subcode": 2388339,
+            "error_user_msg": "This API is not supported for this WhatsApp Business Account."}})
+    real = httpx.AsyncClient
+    monkeypatch.setattr(wo.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
+    with pytest.raises(wo.GraphError) as e:
+        asyncio.run(wo.GraphClient().call("GET", "9001/phone_numbers", "TOKEN"))
+    assert str(e.value) == ("Meta error 100: Invalid parameter "
+                            "(This API is not supported for this WhatsApp Business Account.)")
+    assert "TOKEN" not in str(e.value)
 
 
 def test_register_failure_is_recorded_per_number_not_fatal(ctx):
@@ -252,8 +298,40 @@ def test_token_and_pin_are_encrypted_at_rest_when_kek_is_set(ctx, monkeypatch):
 
 # ───────────────────────── webhook entry point ─────────────────────────
 
-def _partner_added(waba=WABA, owner=OWNER):
-    return {"event": "PARTNER_ADDED", "waba_info": {"waba_id": waba, "owner_business_id": owner}}
+def _partner_added(waba=WABA, owner=OWNER, event="PARTNER_ADDED", **extra):
+    return {"event": event, "waba_info": {"waba_id": waba, "owner_business_id": owner, **extra}}
+
+
+def _deliver(ctx, value, body=b'{"x": 1}'):
+    async def go():
+        waba = await ctx.router.handle_account_update(value, raw_body=body, signature=_sign(body))
+        await asyncio.sleep(0.05)  # let the background task finish
+        return waba
+    return ctx.run(go())
+
+
+def test_partner_app_installed_starts_onboarding(ctx, monkeypatch):
+    # What Meta has actually sent this app for every real client signup.
+    monkeypatch.setenv("FB_APP_ID", "1059846959904091")
+    value = _partner_added(event="PARTNER_APP_INSTALLED", partner_app_id="1059846959904091")
+    assert _deliver(ctx, value) == WABA
+    doc = ctx.run(ctx.db.wa_onboarding_accounts.find_one({"waba_id": WABA}))
+    assert doc and doc["status"] == "unassigned" and doc["owner_business_id"] == OWNER
+
+
+def test_meta_sending_the_event_twice_onboards_once(ctx):
+    value = _partner_added(event="PARTNER_APP_INSTALLED")
+    assert _deliver(ctx, value) == WABA
+    assert _deliver(ctx, value) == WABA
+    assert ctx.graph.paths().count(f"POST {OWNER}/system_user_access_tokens") == 1
+    assert ctx.run(ctx.db.wa_onboarding_accounts.count_documents({})) == 1
+
+
+def test_partner_app_installed_for_another_app_is_ignored(ctx, monkeypatch):
+    monkeypatch.setenv("FB_APP_ID", "1059846959904091")
+    value = _partner_added(event="PARTNER_APP_INSTALLED", partner_app_id="999")
+    assert _deliver(ctx, value) is None
+    assert ctx.graph.calls == [] and ctx.run(ctx.db.wa_onboarding_accounts.count_documents({})) == 0
 
 
 def test_webhook_event_with_valid_signature_starts_onboarding(ctx):
@@ -280,7 +358,10 @@ def test_webhook_event_with_bad_or_missing_signature_is_ignored(ctx, monkeypatch
 
 def test_other_account_update_events_are_ignored(ctx):
     body = b"{}"
-    for event in ("PARTNER_REMOVED", "ACCOUNT_VIOLATION", ""):
+    # MM_LITE_TERMS_SIGNED carries waba_info too, but Meta repeats it for every account of
+    # the client's portfolio (and it is all a sandbox signup sends), so it must not onboard.
+    for event in ("MM_LITE_TERMS_SIGNED", "PARTNER_REMOVED", "PARTNER_APP_UNINSTALLED",
+                  "ACCOUNT_DELETED", "ACCOUNT_VIOLATION", ""):
         value = {"event": event, "waba_info": {"waba_id": WABA, "owner_business_id": OWNER}}
         assert ctx.run(ctx.router.handle_account_update(value, raw_body=body, signature=_sign(body))) is None
     incomplete = {"event": "PARTNER_ADDED", "waba_info": {"waba_id": WABA}}
@@ -413,14 +494,52 @@ def test_assign_errors(ctx):
     assert ctx.client.post(url, json={"company_id": "nope"}, headers=_h("sa")).status_code == 404
 
 
-def test_existing_primary_number_stays_primary(ctx):
-    ctx.run(ctx.db.company_whatsapp_configs.insert_one(
-        {"id": "old", "company_id": "acme", "phone_number_id": "1111", "is_primary": True}))
+def _assign_to_acme(ctx):
     ctx.run(ctx.router.onboard_waba(WABA, OWNER))
-    ctx.client.post(f"/api/whatsapp/onboarding/accounts/{WABA}/assign", json={"company_id": "acme"}, headers=_h("sa"))
-    new = ctx.run(ctx.db.company_whatsapp_configs.find_one({"company_id": "acme", "phone_number_id": "5551"}))
-    old = ctx.run(ctx.db.company_whatsapp_configs.find_one({"company_id": "acme", "phone_number_id": "1111"}))
-    assert new["is_primary"] is False and old["is_primary"] is True
+    r = ctx.client.post(f"/api/whatsapp/onboarding/accounts/{WABA}/assign",
+                        json={"company_id": "acme"}, headers=_h("sa"))
+    assert r.status_code == 200
+    rows = ctx.run(ctx.db.company_whatsapp_configs.find({"company_id": "acme"}).to_list(10))
+    return {r["phone_number_id"]: r for r in rows}
+
+
+def test_number_connected_through_meta_replaces_a_hand_typed_primary(ctx):
+    # The hand-typed row is usually stale (wrong ids, deleted account). It is kept, only demoted.
+    ctx.run(ctx.db.company_whatsapp_configs.insert_one(
+        {"id": "old", "company_id": "acme", "phone_number_id": "1111", "is_primary": True,
+         "onboarded_via": "manual", "access_token": "OLD", "is_active": True, "mock": False}))
+    rows = _assign_to_acme(ctx)
+    assert rows["5551"]["is_primary"] is True and rows["5551"]["access_token"] == BUSINESS_TOKEN
+    assert rows["1111"]["is_primary"] is False and rows["1111"]["access_token"] == "OLD"
+    assert [r["phone_number_id"] for r in rows.values() if r["is_primary"]] == ["5551"]
+
+
+def test_primary_that_was_connected_through_meta_stays_primary(ctx):
+    ctx.run(ctx.db.company_whatsapp_configs.insert_one(
+        {"id": "old", "company_id": "acme", "phone_number_id": "1111", "is_primary": True,
+         "onboarded_via": wo.SOURCE}))
+    rows = _assign_to_acme(ctx)
+    assert rows["1111"]["is_primary"] is True and rows["5551"]["is_primary"] is False
+
+
+def test_same_number_typed_by_hand_earlier_is_updated_in_place(ctx):
+    ctx.run(ctx.db.company_whatsapp_configs.insert_one(
+        {"id": "old", "company_id": "acme", "phone_number_id": "5551", "is_primary": True,
+         "onboarded_via": "manual", "access_token": "OLD", "verify_token": "tzs_keepme"}))
+    rows = _assign_to_acme(ctx)
+    assert list(rows) == ["5551"]
+    row = rows["5551"]
+    assert row["id"] == "old" and row["is_primary"] is True and row["verify_token"] == "tzs_keepme"
+    assert row["access_token"] == BUSINESS_TOKEN and row["onboarded_via"] == wo.SOURCE
+
+
+def test_takeover_does_not_touch_another_companys_primary(ctx):
+    ctx.run(ctx.db.company_whatsapp_configs.insert_many([
+        {"id": "a", "company_id": "acme", "phone_number_id": "1111", "is_primary": True, "onboarded_via": "manual"},
+        {"id": "b", "company_id": "beta", "phone_number_id": "2222", "is_primary": True, "onboarded_via": "manual"}]))
+    _assign_to_acme(ctx)
+    beta = ctx.run(ctx.db.company_whatsapp_configs.find_one({"company_id": "beta"}))
+    assert beta["is_primary"] is True
 
 
 def test_retry_on_attached_account_refreshes_the_company_token(ctx):
