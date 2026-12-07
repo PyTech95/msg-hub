@@ -8,11 +8,12 @@ import { Switch } from "@/components/ui/switch";
 import { Badge } from "@/components/ui/badge";
 import {
   MessageCircle, CheckCircle2, AlertTriangle, Copy, Check,
-  Save, Trash2, PlugZap, Eye, EyeOff, Send, RefreshCw, FileText, Plus,
+  Save, Trash2, PlugZap, Eye, EyeOff, Send, RefreshCw, FileText, Plus, ExternalLink,
 } from "lucide-react";
 import { toast } from "sonner";
 import { useAuth } from "@/contexts/AuthContext";
 import TemplateBuilderDialog from "@/components/TemplateBuilderDialog";
+import WaOnboardingAccounts from "@/components/WaOnboardingAccounts";
 
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL || window.location.origin;
 
@@ -76,22 +77,54 @@ export default function WhatsAppSettings() {
   const [sending, setSending] = useState(false);
   const [sendResult, setSendResult] = useState(null);
 
-  // Meta-hosted WhatsApp Embedded Signup — URL comes ONLY from the frontend env
-  // (REACT_APP_META_EMBEDDED_SIGNUP_URL). No Facebook OAuth dialog fallback.
-  const META_EMBEDDED_SIGNUP_URL = (process.env.REACT_APP_META_EMBEDDED_SIGNUP_URL || "").trim();
+  // Meta-hosted WhatsApp Embedded Signup (Tech Provider onboarding link).
+  // The link comes from the backend (META_EMBEDDED_SIGNUP_URL) and falls back to
+  // the frontend build env (REACT_APP_META_EMBEDDED_SIGNUP_URL).
+  // Flow: the admin enters the number they are connecting -> we record that
+  // intent -> they finish Meta's page -> Meta notifies our webhook -> the backend
+  // attaches the account to this company and the status below turns "connected".
   const META_EMBEDDED_SIGNUP_PREFIX = "https://business.facebook.com/messaging/whatsapp/onboard/";
-  const embeddedSignupConfigured = META_EMBEDDED_SIGNUP_URL.startsWith(META_EMBEDDED_SIGNUP_PREFIX);
+  const [onbCfg, setOnbCfg] = useState(null);       // GET /whatsapp/onboarding/config
+  const [onbStatus, setOnbStatus] = useState(null); // GET /whatsapp/onboarding/status
+  const [onbPhone, setOnbPhone] = useState("");
+  const [onbStarting, setOnbStarting] = useState(false);
+  const signupUrl = ((onbCfg && onbCfg.signup_url) || process.env.REACT_APP_META_EMBEDDED_SIGNUP_URL || "").trim();
+  const embeddedSignupConfigured = !!(onbCfg && onbCfg.enabled) && signupUrl.startsWith(META_EMBEDDED_SIGNUP_PREFIX);
+  const onbPending = !!(onbStatus && onbStatus.pending);
 
-  const startEmbeddedSignup = () => {
-    if (!META_EMBEDDED_SIGNUP_URL) {
-      toast.error("Meta Embedded Signup is not configured. Please contact the administrator.");
-      return;
+  const loadOnboarding = async () => {
+    try {
+      const [c, s] = await Promise.all([
+        api.get("/whatsapp/onboarding/config"),
+        api.get("/whatsapp/onboarding/status"),
+      ]);
+      setOnbCfg(c.data);
+      setOnbStatus(s.data);
+    } catch (err) {
+      setOnbCfg({ enabled: false });  // older backend or not configured: show the manual form only
     }
+  };
+
+  const startEmbeddedSignup = async (e) => {
+    if (e) e.preventDefault();
     if (!embeddedSignupConfigured) {
-      toast.error("Meta Embedded Signup URL is misconfigured. Please contact the administrator.");
+      toast.error("WhatsApp onboarding is not configured yet. Please contact the administrator.");
       return;
     }
-    window.open(META_EMBEDDED_SIGNUP_URL, "_blank", "noopener,noreferrer");
+    // Open the tab during the click itself so popup blockers allow it, then point it at Meta.
+    const win = window.open("about:blank", "_blank");
+    setOnbStarting(true);
+    try {
+      const { data } = await api.post("/whatsapp/onboarding/intent", { phone: onbPhone });
+      const url = ((data && data.signup_url) || signupUrl).trim();
+      setOnbStatus(s => ({ ...(s || {}), intent: data.intent, pending: true }));
+      if (win) { win.opener = null; win.location.href = url; }
+      else window.open(url, "_blank", "noopener,noreferrer");
+      toast.success("Finish the steps on Meta's page. This screen updates when your number is connected.");
+    } catch (err) {
+      if (win) win.close();
+      toast.error(err.response?.data?.detail || "Could not start WhatsApp onboarding");
+    } finally { setOnbStarting(false); }
   };
 
   const load = async () => {
@@ -113,6 +146,22 @@ export default function WhatsAppSettings() {
     }
   };
   useEffect(() => { load(); }, []);
+  useEffect(() => { if (user?.company_id) loadOnboarding(); }, [user?.company_id]);
+  useEffect(() => {
+    // While Meta's page is open in another tab, poll until the number shows up.
+    if (!onbPending) return undefined;
+    const timer = setInterval(async () => {
+      try {
+        const { data } = await api.get("/whatsapp/onboarding/status");
+        setOnbStatus(data);
+        if (!data.pending && data.intent?.status === "matched") {
+          toast.success("WhatsApp number connected");
+          load();
+        }
+      } catch (err) { /* keep polling; a transient error is not worth a toast */ }
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [onbPending]);
   useEffect(() => {
     // Auto-load templates when: (a) company admin has waba_id configured, OR (b) super admin has platform env live
     const canLoad = cfg && templates === null && !tplLoading && (
@@ -338,6 +387,8 @@ export default function WhatsAppSettings() {
             </CardContent>
           </Card>
         )}
+        {/* Client WhatsApp accounts that arrived through Meta's onboarding link */}
+        <WaOnboardingAccounts />
         {/* Platform-level templates were moved to the dedicated Templates page. */}
         <TemplateBuilderDialog open={showBuilder} onOpenChange={setShowBuilder} onCreated={loadTemplates} />
       </div>
@@ -372,16 +423,62 @@ export default function WhatsAppSettings() {
               <div className="text-xs font-semibold uppercase tracking-wider text-blue-900 dark:text-blue-200">Recommended · Meta Embedded Signup</div>
             </div>
             <div className="text-xs text-muted-foreground">
-              Connect your WhatsApp Business Account with one click via Meta&apos;s official signup dialog. No manual token copy-paste — we exchange the code server-side and store your credentials securely.
+              Connect your WhatsApp Business Account on Meta&apos;s official signup page. No token copy-paste: when you finish there, your number appears here by itself and is stored securely.
             </div>
+
+            {onbStatus?.connected && (
+              <div className="p-2 rounded-sm border border-emerald-300 bg-emerald-50 dark:bg-emerald-900/20 text-xs space-y-1" data-testid="wa-onboarding-connected">
+                <div className="flex items-center gap-2 font-medium">
+                  <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" /> Connected through Meta
+                </div>
+                {(onbStatus.numbers || []).map(n => (
+                  <div key={n.phone_number_id} className="pl-6">
+                    <span className="font-mono">{n.display_phone_number || n.phone_number_id}</span>
+                    {n.verified_name ? <span className="text-muted-foreground"> · {n.verified_name}</span> : null}
+                    {n.is_primary ? <span className="text-muted-foreground"> · primary</span> : null}
+                  </div>
+                ))}
+                <div className="pl-6 text-muted-foreground">
+                  Meta needs a payment method on your WhatsApp account before template messages can go out: WhatsApp Manager → Overview → Add payment method.
+                  {" "}<a className="underline" href="/whatsapp-numbers">Manage numbers →</a>
+                </div>
+              </div>
+            )}
+
+            {onbPending && (
+              <div className="p-2 rounded-sm border border-amber-300 bg-amber-50 dark:bg-amber-900/20 text-xs space-y-2" data-testid="wa-onboarding-pending">
+                <div className="flex items-start gap-2">
+                  <RefreshCw className="h-4 w-4 text-amber-600 shrink-0 mt-0.5 animate-spin" />
+                  <div>
+                    Waiting for Meta. Finish the steps on Meta&apos;s page for <span className="font-mono">{onbStatus?.intent?.phone}</span>. This screen updates by itself.
+                    If the number does not appear a few minutes after you finish, contact support and we will attach it for you.
+                  </div>
+                </div>
+                <Button type="button" variant="outline" size="sm" className="rounded-sm gap-1 h-7"
+                  onClick={() => window.open(signupUrl, "_blank", "noopener,noreferrer")} data-testid="wa-onboarding-reopen">
+                  <ExternalLink className="h-3.5 w-3.5" /> Open Meta&apos;s page again
+                </Button>
+              </div>
+            )}
+
             {embeddedSignupConfigured ? (
-              <Button type="button" onClick={startEmbeddedSignup}
-                className="rounded-sm gap-2 bg-blue-600 hover:bg-blue-700 text-white" data-testid="wa-embedded-signup-button">
-                <MessageCircle className="h-3.5 w-3.5" /> Connect WhatsApp with Meta
-              </Button>
+              <form onSubmit={startEmbeddedSignup} className="grid grid-cols-1 md:grid-cols-[260px_auto] gap-2 items-end" data-testid="wa-onboarding-form">
+                <div className="space-y-1">
+                  <Label className="text-xs">WhatsApp number you are connecting</Label>
+                  <Input required placeholder="+91 98765 43210" value={onbPhone} onChange={e => setOnbPhone(e.target.value)}
+                    className="rounded-sm font-mono" data-testid="wa-onboarding-phone-input" />
+                </div>
+                <Button type="submit" disabled={onbStarting}
+                  className="rounded-sm gap-2 bg-blue-600 hover:bg-blue-700 text-white justify-self-start" data-testid="wa-embedded-signup-button">
+                  <MessageCircle className="h-3.5 w-3.5" /> {onbStarting ? "Opening Meta…" : (onbStatus?.connected ? "Connect another number" : "Connect WhatsApp with Meta")}
+                </Button>
+                <div className="md:col-span-2 text-[11px] text-muted-foreground">
+                  Enter the same number you will choose on Meta&apos;s page. We use it to attach the account to your company.
+                </div>
+              </form>
             ) : (
               <div className="p-2 rounded-sm border border-dashed border-blue-300 bg-white/50 dark:bg-black/20 text-[11px] text-muted-foreground" data-testid="wa-embedded-signup-unconfigured">
-                Meta Embedded Signup is not configured. Please contact the administrator to set <code className="bg-muted px-1 rounded">REACT_APP_META_EMBEDDED_SIGNUP_URL</code> in the frontend env, then rebuild. Until then, use manual credential setup below.
+                One-click WhatsApp onboarding is not switched on for this platform yet. Please contact the administrator. Until then, use the manual credential setup below.
               </div>
             )}
           </CardContent>
