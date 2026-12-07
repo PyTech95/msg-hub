@@ -57,3 +57,22 @@ Existing Meta templates created before this update do not automatically have a l
 - Changed `DEMO_MODE` fallback to `false`; fake sample contacts are no longer created unless demo mode is explicitly enabled.
 - Added opt-in `REMOVE_LEGACY_DEMO_DATA=true` one-time cleanup for the exact old seeded demo contacts/inbox/campaign records.
 - Existing real contacts, conversations, messages and non-demo modules are not deleted by this cleanup.
+
+## WhatsApp client onboarding through Meta's hosted link (Tech Provider)
+
+- `backend/wa_onboarding.py` (new)
+  - Handles Meta's `account_update` webhook event `PARTNER_ADDED`, which Meta sends when a client finishes the hosted onboarding link.
+  - Fetches the client's business token and phone numbers, subscribes the app to the client's WABA, registers each number, and stores the account in `wa_onboarding_accounts` (token and PIN encrypted).
+  - Attaches the account to a company by writing `company_whatsapp_configs` rows, so sending, inbound routing, templates and the wallet work unchanged.
+  - New endpoints under `/api/whatsapp/onboarding/*` for Company Admins (start, status) and the Super Admin (list, assign, re-run, fetch by ids).
+- `backend/server.py`
+  - `/api/webhook/whatsapp` passes `account_update` events to the new module.
+  - Deleting a company returns its onboarded accounts to the unassigned pool.
+- `frontend/src/pages/WhatsAppSettings.jsx`
+  - Company Admin enters the number being connected, opens Meta's page, and sees the status update by itself.
+- `frontend/src/components/WaOnboardingAccounts.jsx` (new)
+  - Super Admin list of accounts connected through Meta, with assign, move and re-run.
+- `backend/tests/test_wa_onboarding_unit.py` (new)
+  - 31 unit tests with an in-memory database and a fake Graph API.
+
+See `WHATSAPP_ONBOARDING.md` for setup and testing.

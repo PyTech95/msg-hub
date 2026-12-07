@@ -1693,6 +1693,7 @@ TENANT_COLLECTIONS = [
     "notice_templates", "notice_pdfs", "voice_campaigns", "reminder_schedules",
     "usage_records", "audit_logs", "company_whatsapp_configs",
     "wallets", "wallet_transactions", "wallet_recharge_orders", "wallet_alerts",
+    "wa_onboarding_intents",
 ]
 
 @api.get("/companies")
@@ -1756,6 +1757,9 @@ async def delete_company(company_id: str, actor: dict = Depends(require_roles("s
         await db.message_events.delete_many({"message_id": {"$in": msg_ids}})
     for coll in TENANT_COLLECTIONS:
         await db[coll].delete_many({"company_id": company_id})
+    # WhatsApp accounts onboarded through Meta's link go back to the unassigned pool
+    await db.wa_onboarding_accounts.update_many(
+        {"company_id": company_id}, {"$set": {"company_id": None, "status": "unassigned"}})
     await db.users.delete_many({"company_id": company_id})
     await db.companies.delete_one({"id": company_id})
     await audit("company_deleted", "company", company_id, actor, {"name": comp.get("name")})
@@ -3544,6 +3548,16 @@ async def meta_whatsapp_webhook(request: _FRequest):
     n_status, n_inbound = 0, 0
     for entry in payload.get("entry", []) or []:
         for change in entry.get("changes", []) or []:
+            if change.get("field") == "account_update":
+                # Tech Provider onboarding: a client finished Meta's hosted signup link
+                # (event PARTNER_ADDED). Handled in wa_onboarding.py, in the background.
+                try:
+                    await wa_onboarding_handle_account_update(
+                        change.get("value") or {}, raw_body=raw,
+                        signature=request.headers.get("X-Hub-Signature-256") or "")
+                except Exception as e:
+                    log.warning("account_update handling failed: %s", e)
+                continue
             if change.get("field") != "messages":
                 continue
             value = change.get("value", {}) or {}
@@ -6525,6 +6539,35 @@ app.include_router(build_otp_admin_router(
     db=db, current_user=current_user, require_roles=require_roles,
     audit=audit, cflt=cflt,
 ))
+
+# ───────────────────────── WhatsApp client onboarding (Tech Provider) ──────────
+# A client finishes Meta's hosted signup link -> Meta sends `account_update`
+# (PARTNER_ADDED) to /api/webhook/whatsapp -> wa_onboarding.py fetches the
+# client's token and numbers, subscribes + registers them, and attaches the
+# account to a company (company_whatsapp_configs).
+from wa_onboarding import build_wa_onboarding_router
+
+async def _wa_platform_system_token() -> str:
+    """Our own system user token: META_SYSTEM_TOKEN, else the platform's live
+    Meta WhatsApp credentials (Provider Vault, then env)."""
+    tok = (os.environ.get("META_SYSTEM_TOKEN") or "").strip()
+    if tok:
+        return tok
+    try:
+        creds = await meta_wa_credentials()
+    except HTTPException:
+        creds = None
+    return crypto.decrypt((creds or {}).get("access_token") or "") or ""
+
+_wa_onboarding_router = build_wa_onboarding_router(
+    db=db, require_roles=require_roles, platform_only=platform_only,
+    audit=audit, crypto=crypto, get_platform_token=_wa_platform_system_token,
+    ws_hub=ws_hub, encrypted_fields=WA_CFG_ENCRYPTED_FIELDS,
+)
+app.include_router(_wa_onboarding_router)
+app.add_event_handler("startup", _wa_onboarding_router.ensure_indexes)
+# Called by the Meta webhook above for `account_update` events
+wa_onboarding_handle_account_update = _wa_onboarding_router.handle_account_update
 
 # ───────────────────────── Chatbot module (configurable WhatsApp auto-reply) ──
 # Registers /api/chatbots/* endpoints as a dedicated router.
