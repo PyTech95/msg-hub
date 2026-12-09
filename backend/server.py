@@ -20,7 +20,7 @@ import asyncio
 import logging
 import secrets
 from datetime import datetime, timezone, timedelta
-from typing import Optional, List, Dict, Any, Literal
+from typing import Optional, List, Dict, Any, Literal, Tuple
 
 import bcrypt
 import httpx
@@ -730,6 +730,36 @@ ADAPTERS["whatsapp"] = meta_wa.build_adapter(BaseAdapter, meta_wa_credentials)
 log.info("Meta WhatsApp Cloud adapter wired (env_live=%s, multi-tenant capable)", bool(meta_wa.env_config()))
 
 PRICING = {"sms": 0.25, "whatsapp": 0.40, "rcs": 0.50, "voice": 1.20, "email": 0.10, "slack": 0.00}  # INR per unit (msg or min)
+
+# WhatsApp is charged by Meta's message category (marketing / utility / authentication /
+# service), not by the flat PRICING["whatsapp"] above, which only remains as the fallback
+# for sends made without a company. Prices and the category lookup live in wa_pricing.py.
+from wa_pricing import WaPricing, build_wa_pricing_router
+wa_pricing = WaPricing(db, get_credentials=meta_wa_credentials,
+                       list_templates=meta_wa.list_message_templates)
+
+
+async def _send_price(channel: str, company_id: Optional[str], *,
+                      template_name: Optional[str] = None,
+                      template_language: Optional[str] = None,
+                      phone_number_id: Optional[str] = None) -> Tuple[int, Dict[str, Any]]:
+    """What one outbound message costs the wallet: (paise, details for the wallet entry).
+    A send without a company (platform staff) is free, as it always was."""
+    if not company_id:
+        return 0, {}
+    if channel != "whatsapp":
+        return _price_paise(channel), {}
+    quote = await wa_pricing.price_for_send(
+        company_id, template_name=template_name, template_language=template_language,
+        phone_number_id=phone_number_id)
+    return quote["price_paise"], {"wa_category": quote["category"]}
+
+
+def _usage_amount(channel: str, price_paise: int, company_id: Optional[str]) -> float:
+    """Rupees written to usage_records for one message (what the wallet was charged)."""
+    if channel == "whatsapp" and company_id:
+        return price_paise / 100.0
+    return PRICING[channel]
 
 async def emit_event(message_id: str, event_type: str, **extra):
     evt = {
@@ -2366,10 +2396,12 @@ async def _send_one_campaign_recipient(campaign_id: str, channel: str, adapter, 
         "created_at": iso(now_utc()), "updated_at": iso(now_utc()),
     }
     await db.messages.insert_one(msg)
-    price_paise = _price_paise(channel) if company_id else 0
+    price_paise, price_info = await _send_price(
+        channel, company_id, template_name=tpl.get("template_name"),
+        template_language=tpl.get("template_language"), phone_number_id=tpl.get("phone_number_id"))
     if company_id and price_paise > 0:
         ok = await _debit_wallet(company_id, price_paise,
-                                 {"message_id": mid, "channel": channel, "campaign_id": campaign_id})
+                                 {"message_id": mid, "channel": channel, "campaign_id": campaign_id, **price_info})
         if not ok:
             await db.messages.update_one({"id": mid}, {"$set": {"status": "failed"}})
             await emit_event(mid, "failed", reason="insufficient_wallet_balance")
@@ -2422,7 +2454,7 @@ async def _send_one_campaign_recipient(campaign_id: str, channel: str, adapter, 
         await emit_event(mid, "sent", source=getattr(adapter, "provider_key", "live"))
         await db.usage_records.insert_one({
             "id": new_id(), "channel": channel, "message_id": mid, "units": 1,
-            "amount": PRICING[channel], "currency": "INR", "company_id": company_id,
+            "amount": _usage_amount(channel, price_paise, company_id), "currency": "INR", "company_id": company_id,
             "created_at": iso(now_utc()),
         })
     else:
@@ -2460,10 +2492,12 @@ async def _enqueue_recipient_celery(campaign_id: str, channel: str, tpl: dict, c
         "broadcast_engine": "celery",
         "created_at": iso(now_utc()), "updated_at": iso(now_utc()),
     })
-    price_paise = _price_paise(channel) if company_id else 0
+    price_paise, price_info = await _send_price(
+        channel, company_id, template_name=tpl.get("template_name"),
+        template_language=tpl.get("template_language"), phone_number_id=tpl.get("phone_number_id"))
     if company_id and price_paise > 0:
         ok = await _debit_wallet(company_id, price_paise,
-                                 {"message_id": mid, "channel": channel, "campaign_id": campaign_id})
+                                 {"message_id": mid, "channel": channel, "campaign_id": campaign_id, **price_info})
         if not ok:
             await db.messages.update_one({"id": mid}, {"$set": {"status": "failed", "error": "insufficient_wallet_balance"}})
             await emit_event(mid, "failed", reason="insufficient_wallet_balance")
@@ -2797,10 +2831,13 @@ async def send_message(body: SendMessageIn, background: BackgroundTasks, user: d
         }
     await db.messages.insert_one(msg)
     # Wallet check + debit (skipped for Super Admin / no-company sends)
-    price_paise = _price_paise(body.channel)
+    price_paise, price_info = await _send_price(
+        body.channel, user.get("company_id"),
+        template_name=body.template_name if is_wa_template else None,
+        template_language=body.template_language, phone_number_id=body.phone_number_id)
     if user.get("company_id") and price_paise > 0:
         ok = await _debit_wallet(user["company_id"], price_paise,
-                                 {"message_id": mid, "channel": body.channel, "contact_id": body.contact_id})
+                                 {"message_id": mid, "channel": body.channel, "contact_id": body.contact_id, **price_info})
         if not ok:
             await db.messages.update_one({"id": mid}, {"$set": {"status": "failed"}})
             await emit_event(mid, "failed", reason="Insufficient wallet balance")
@@ -2858,7 +2895,7 @@ async def send_message(body: SendMessageIn, background: BackgroundTasks, user: d
         await emit_event(mid, "sent", source=getattr(adapter, "provider_key", "live"))
         await db.usage_records.insert_one({
             "id": new_id(), "channel": body.channel, "message_id": mid, "units": 1,
-            "amount": PRICING[body.channel], "currency": "INR", "company_id": user.get("company_id"), "created_at": iso(now_utc()),
+            "amount": _usage_amount(body.channel, price_paise, user.get("company_id")), "currency": "INR", "company_id": user.get("company_id"), "created_at": iso(now_utc()),
         })
     else:
         background.add_task(deliver_message, mid, body.channel)
@@ -3674,10 +3711,11 @@ async def whatsapp_send_contact_card(body: WhatsAppContactCardIn, user: dict = D
     payload = {"messaging_product": "whatsapp", "to": phone.lstrip("+"),
                "type": "contacts", "contacts": [contact_obj]}
     # Wallet debit BEFORE the Meta call so parity with other send endpoints holds.
-    price_paise = _price_paise("whatsapp")
+    price_paise, price_info = await _send_price(
+        "whatsapp", user.get("company_id"), phone_number_id=body.phone_number_id)
     if user.get("company_id") and price_paise > 0:
         ok = await _debit_wallet(user["company_id"], price_paise,
-                                 {"channel": "whatsapp", "kind": "contact_card", "to": phone})
+                                 {"channel": "whatsapp", "kind": "contact_card", "to": phone, **price_info})
         if not ok:
             raise HTTPException(402, "Insufficient wallet balance. Please recharge your wallet to send messages.")
     try:
@@ -3757,10 +3795,13 @@ async def _wa_send_text(to: str, message: str, user: dict, *,
         }
     await db.messages.insert_one(msg_doc)
     # Wallet check + debit
-    price_paise = _price_paise("whatsapp")
+    price_paise, price_info = await _send_price(
+        "whatsapp", user.get("company_id"),
+        template_name=template_name if is_template else None,
+        template_language=template_language, phone_number_id=phone_number_id)
     if user.get("company_id") and price_paise > 0:
         ok = await _debit_wallet(user["company_id"], price_paise,
-                                 {"message_id": mid, "channel": "whatsapp", "to": phone})
+                                 {"message_id": mid, "channel": "whatsapp", "to": phone, **price_info})
         if not ok:
             await db.messages.update_one({"id": mid}, {"$set": {"status": "failed"}})
             await emit_event(mid, "failed", reason="Insufficient wallet balance", source="wallet")
@@ -3817,7 +3858,7 @@ async def _wa_send_text(to: str, message: str, user: dict, *,
         await emit_event(mid, "sent", source="meta_whatsapp")
         await db.usage_records.insert_one({
             "id": new_id(), "channel": "whatsapp", "message_id": mid, "units": 1,
-            "amount": PRICING["whatsapp"], "currency": "INR", "company_id": user.get("company_id"), "created_at": iso(now_utc()),
+            "amount": _usage_amount("whatsapp", price_paise, user.get("company_id")), "currency": "INR", "company_id": user.get("company_id"), "created_at": iso(now_utc()),
         })
     else:
         # background delivery lifecycle simulation for mock/queued path
@@ -4486,6 +4527,10 @@ async def list_wa_templates(status: Optional[str] = None, limit: int = 100,
         access_token, waba_id, graph_version=graph_version, limit=limit)
     if not result["ok"]:
         return {"ok": False, "templates": [], "error": result["error"]}
+    try:  # what each template costs to send depends on its category
+        await wa_pricing.remember_templates(waba_id, result["templates"])
+    except Exception as e:
+        log.warning("Could not store template categories for %s: %s", waba_id, e)
     # Load locally persisted header assets. Meta returns a header_handle for template
     # creation, not a browser-viewable media URL, so GridFS is the authoritative
     # preview source for media uploaded through this console.
@@ -4902,7 +4947,9 @@ async def get_wallet(user: dict = Depends(current_user)):
         "low_balance_threshold_paise": w.get("low_balance_threshold_paise", 5000),
         "low_balance": w["balance_paise"] < w.get("low_balance_threshold_paise", 5000),
         "transactions": txns,
-        "pricing_paise": {ch: _price_paise(ch) for ch in ("sms", "whatsapp", "rcs", "voice", "email")},
+        "pricing_paise": {ch: _price_paise(ch) for ch in ("sms", "rcs", "voice", "email")},
+        # WhatsApp has one price per Meta category (wa_pricing.py), so it is listed apart.
+        "whatsapp_pricing_paise": await wa_pricing.rates_paise(),
     }
 
 
@@ -5481,11 +5528,12 @@ async def whatsapp_send_media(
         raise HTTPException(400, "WhatsApp is not configured for this tenant. Ask your admin to set up Meta credentials.")
 
     # Wallet check + debit BEFORE writing to GridFS to avoid orphans on 402
-    price_paise = _price_paise("whatsapp")
+    price_paise, price_info = await _send_price(
+        "whatsapp", user.get("company_id"), phone_number_id=phone_number_id)
     mid = new_id()
     if user.get("company_id") and price_paise > 0:
         ok = await _debit_wallet(user["company_id"], price_paise,
-                                 {"message_id": mid, "channel": "whatsapp", "to": phone, "media": kind})
+                                 {"message_id": mid, "channel": "whatsapp", "to": phone, "media": kind, **price_info})
         if not ok:
             raise HTTPException(402, "Insufficient wallet balance. Please recharge your wallet to send messages.")
 
@@ -6566,6 +6614,11 @@ _wa_onboarding_router = build_wa_onboarding_router(
 )
 app.include_router(_wa_onboarding_router)
 app.add_event_handler("startup", _wa_onboarding_router.ensure_indexes)
+
+# WhatsApp price per message by category: GET/PUT /api/settings/wa-pricing
+app.include_router(build_wa_pricing_router(
+    pricing=wa_pricing, current_user=current_user, platform_only=platform_only, audit=audit))
+app.add_event_handler("startup", wa_pricing.ensure_indexes)
 # Called by the Meta webhook above for `account_update` events
 wa_onboarding_handle_account_update = _wa_onboarding_router.handle_account_update
 

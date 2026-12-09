@@ -29,7 +29,8 @@ const resolveField = (path, c) => {
   return "";
 };
 
-const WA_UNIT_PRICE_INR = 0.40;   // matches backend PRICING["whatsapp"]
+// Shown until GET /settings/wa-pricing answers. Same numbers as DEFAULT_PRICING_INR in backend/wa_pricing.py.
+const WA_FALLBACK_PRICES_INR = { marketing: 1.10, utility: 0.40, authentication: 0.40, service: 0.40 };
 
 /* ─────────────────── Mini WhatsApp preview bubble ─────────────────── */
 function WaPreview({ headerText, headerFormat, bodyText, footerText, buttons }) {
@@ -84,8 +85,16 @@ export default function ContactsBulkPanel({ selectedContacts, onCleared, onChang
   const [showList, setShowList] = useState(false);
   const [sending, setSending] = useState(false);
   const [variableMap, setVariableMap] = useState({});       // { "1": {source, value} }
+  const [waPrices, setWaPrices] = useState(WA_FALLBACK_PRICES_INR);   // ₹ per message, by Meta category
 
   const count = selectedContacts.length;
+  const hasSelection = count > 0;
+  useEffect(() => {
+    if (!hasSelection) return;
+    api.get("/settings/wa-pricing")
+      .then(r => { if (r.data?.rates) setWaPrices(r.data.rates); })
+      .catch(() => {});
+  }, [hasSelection]);
 
   const loadTemplates = async () => {
     setTplLoading(true); setTplErr("");
@@ -256,7 +265,12 @@ export default function ContactsBulkPanel({ selectedContacts, onCleared, onChang
 
   if (count === 0) return null;
 
-  const estimatedCost = (WA_UNIT_PRICE_INR * validation.valid.length).toFixed(2);
+  // The wallet is charged by the template's Meta category. A template whose category we
+  // cannot read is charged the highest template price, exactly as the backend does.
+  const pickedCategory = (picked?.category || "").toLowerCase();
+  const unitPrice = Number(waPrices[pickedCategory]
+    ?? Math.max(waPrices.marketing, waPrices.utility, waPrices.authentication));
+  const estimatedCost = (unitPrice * validation.valid.length).toFixed(2);
 
   return (
     <div className="ml-auto flex items-center gap-2 flex-wrap" data-testid="contacts-bulk-panel">
@@ -416,8 +430,8 @@ export default function ContactsBulkPanel({ selectedContacts, onCleared, onChang
               <div className="p-2 rounded-sm border"><div className="text-[10px] text-muted-foreground">Skipped</div><div className="font-mono text-red-700">{validation.invalid.length}</div></div>
             </div>
             <div className="p-2 rounded-sm border bg-muted/20">
-              <div className="text-[10px] text-muted-foreground">Estimated Meta cost</div>
-              <div className="font-mono">₹ {estimatedCost} <span className="text-muted-foreground text-[10px]">(₹{WA_UNIT_PRICE_INR}/msg × {validation.valid.length})</span></div>
+              <div className="text-[10px] text-muted-foreground">Estimated wallet charge</div>
+              <div className="font-mono" data-testid="bulk-estimated-cost">₹ {estimatedCost} <span className="text-muted-foreground text-[10px]">(₹{unitPrice.toFixed(2)}/msg × {validation.valid.length}{pickedCategory ? ` · ${pickedCategory} template` : ""})</span></div>
             </div>
             {validation.invalid.length > 0 && (
               <div className="flex items-start gap-1 text-[11px] text-amber-800 dark:text-amber-300 p-2 rounded-sm border border-amber-300 bg-amber-50 dark:bg-amber-900/20">

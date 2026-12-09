@@ -13,6 +13,14 @@ import { useAuth } from "@/contexts/AuthContext";
 function fmt(ts) { return new Date(ts).toLocaleString(); }
 const paiseToINR = (p) => (p / 100).toFixed(2);
 
+// How each Meta message category is named on the wallet page.
+const WA_CATEGORY_LABEL = {
+  marketing: "marketing template",
+  utility: "utility template",
+  authentication: "OTP template",
+  service: "reply without template",
+};
+
 export default function Wallet() {
   const { user } = useAuth();
   const [wallet, setWallet] = useState(null);
@@ -214,6 +222,12 @@ export default function Wallet() {
           <CardContent className="p-5">
             <div className="text-[10px] uppercase tracking-[0.15em] text-muted-foreground mb-2">Cost per message</div>
             <div className="space-y-1 text-sm">
+              {Object.entries(wallet.whatsapp_pricing_paise || {}).map(([cat, p]) => (
+                <div key={`wa-${cat}`} className="flex justify-between border-b pb-1 last:border-0" data-testid={`wa-price-${cat}`}>
+                  <span>WhatsApp · {WA_CATEGORY_LABEL[cat] || cat}</span>
+                  <span className="font-mono text-muted-foreground">₹{paiseToINR(p)}</span>
+                </div>
+              ))}
               {Object.entries(wallet.pricing_paise).map(([ch, p]) => (
                 <div key={ch} className="flex justify-between border-b pb-1 last:border-0">
                   <span className="capitalize">{ch}</span>

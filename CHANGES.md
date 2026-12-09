@@ -84,3 +84,32 @@ Existing Meta templates created before this update do not automatically have a l
 - Backend only. No frontend rebuild is needed.
 
 See `WHATSAPP_ONBOARDING.md` for setup and testing.
+
+## WhatsApp price per message by Meta category (9 Dec 2026)
+
+The wallet used to be charged one flat price (Rs 0.40) for every WhatsApp message. Meta bills
+by category, and a marketing template costs it Rs 0.8631 plus GST in India, so every marketing
+message was sold below cost.
+
+- New `backend/wa_pricing.py`
+  - Four prices, rupees per message: `marketing` 1.10, `utility` 0.40, `authentication` 0.40,
+    `service` 0.40 (a reply that is not a template: text, media, contact card).
+  - Stored in `system_settings` under the key `wa_pricing`; defaults apply until someone saves.
+  - A template's category is read from Meta and remembered in `wa_template_categories`
+    (re-checked every 6 hours, because Meta can move a template to another category).
+  - A template whose category cannot be read is charged the highest template price, so it is
+    never sold below cost.
+- `backend/server.py`
+  - Every WhatsApp wallet debit (single send, `/messages/send`, campaigns on both engines,
+    media, contact card) now uses the category price; refunds return the same amount.
+  - Wallet entries carry `meta.wa_category`; `usage_records.amount` is what the wallet paid.
+  - `GET /api/wallet` lists WhatsApp prices in `whatsapp_pricing_paise`.
+  - `GET /api/settings/wa-pricing` (any signed-in user) and `PUT /api/settings/wa-pricing`
+    (platform Super Admin only, audited as `wa_pricing_updated`).
+- Frontend
+  - Settings: Super Admin card "WhatsApp price per message".
+  - Wallet: "Cost per message" shows the four WhatsApp prices.
+  - Contacts bulk send: the estimate uses the picked template's own price.
+- SMS, RCS, voice, email and the OTP plans are unchanged.
+- Tests: `backend/tests/test_wa_pricing_unit.py` (31 tests).
+- Deploy: backend restart AND a frontend rebuild are needed.

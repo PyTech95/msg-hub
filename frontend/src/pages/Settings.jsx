@@ -8,9 +8,17 @@ import { useAuth } from "@/contexts/AuthContext";
 import { useTheme } from "@/contexts/ThemeContext";
 import { Switch } from "@/components/ui/switch";
 import { ChannelBadge } from "@/components/Badges";
-import { KeyRound, Percent, ShieldCheck, ShieldAlert } from "lucide-react";
+import { IndianRupee, KeyRound, Percent, ShieldCheck, ShieldAlert } from "lucide-react";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog";
 import { toast } from "sonner";
+
+// The four categories Meta bills a WhatsApp message under (see backend/wa_pricing.py).
+const WA_PRICE_FIELDS = [
+  { key: "marketing", label: "Marketing template", hint: "Offers, promotions" },
+  { key: "utility", label: "Utility template", hint: "Order and payment updates" },
+  { key: "authentication", label: "OTP template", hint: "Login and verification codes" },
+  { key: "service", label: "Reply without template", hint: "Text, media or contact card inside 24 hours" },
+];
 
 export default function Settings() {
   const { user } = useAuth();
@@ -19,6 +27,8 @@ export default function Settings() {
   const [saving, setSaving] = useState(false);
   const [markup, setMarkup] = useState(null);
   const [savingMarkup, setSavingMarkup] = useState(false);
+  const [waPricing, setWaPricing] = useState(null);       // ₹ per WhatsApp message, by Meta category
+  const [savingWaPricing, setSavingWaPricing] = useState(false);
 
   const [twofa, setTwofa] = useState({ enabled: false });
   const [setupData, setSetupData] = useState(null);
@@ -28,6 +38,7 @@ export default function Settings() {
 
   useEffect(() => {
     api.get("/settings/markup").then(r => setMarkup(r.data));
+    api.get("/settings/wa-pricing").then(r => setWaPricing(r.data.rates)).catch(() => {});
     api.get("/auth/2fa/status").then(r => setTwofa(r.data));
   }, []);
 
@@ -53,6 +64,21 @@ export default function Settings() {
       toast.success("Markup updated");
     } catch (err) { toast.error(err.response?.data?.detail || "Failed"); }
     finally { setSavingMarkup(false); }
+  };
+
+  const saveWaPricing = async (e) => {
+    e.preventDefault();
+    setSavingWaPricing(true);
+    try {
+      const body = {};
+      WA_PRICE_FIELDS.forEach(f => { body[f.key] = Number(waPricing[f.key]); });
+      const { data } = await api.put("/settings/wa-pricing", body);
+      setWaPricing(data.rates);
+      toast.success("WhatsApp prices updated");
+    } catch (err) {
+      const d = err.response?.data?.detail;
+      toast.error(typeof d === "string" ? d : "Enter a price from 0 to 100 for each row");
+    } finally { setSavingWaPricing(false); }
   };
 
   const start2FA = async () => {
@@ -81,6 +107,7 @@ export default function Settings() {
   };
 
   const isSuperAdmin = user?.role === "super_admin";
+  const isPlatformAdmin = isSuperAdmin && !user?.company_id;
 
   return (
     <div className="space-y-4 max-w-3xl" data-testid="settings-page">
@@ -167,6 +194,39 @@ export default function Settings() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {isPlatformAdmin && waPricing && (
+        <Card className="rounded-sm shadow-none" data-testid="wa-pricing-card">
+          <CardContent className="p-5 space-y-3">
+            <div>
+              <h3 className="text-lg font-bold flex items-center gap-2"><IndianRupee className="h-4 w-4" /> WhatsApp price per message</h3>
+              <p className="text-xs text-muted-foreground">
+                What a client&apos;s wallet is charged for each WhatsApp message. Meta bills you by these same four
+                categories, so keep every price above Meta&apos;s rate for it. A change applies to the next message sent.
+              </p>
+            </div>
+            <form onSubmit={saveWaPricing} className="space-y-3">
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                {WA_PRICE_FIELDS.map(f => (
+                  <div key={f.key}>
+                    <Label>{f.label}</Label>
+                    <div className="relative mt-1">
+                      <span className="absolute left-2 top-2 text-xs text-muted-foreground">₹</span>
+                      <Input type="number" min={0} max={100} step={0.01} required
+                        value={waPricing[f.key] ?? ""}
+                        onChange={e => setWaPricing({ ...waPricing, [f.key]: e.target.value })}
+                        className="rounded-sm pl-6 font-mono"
+                        data-testid={`wa-price-${f.key}-input`} />
+                    </div>
+                    <div className="text-[10px] text-muted-foreground mt-1">{f.hint}</div>
+                  </div>
+                ))}
+              </div>
+              <Button type="submit" disabled={savingWaPricing} className="rounded-sm" data-testid="save-wa-pricing-button">{savingWaPricing ? "Saving…" : "Save WhatsApp prices"}</Button>
+            </form>
+          </CardContent>
+        </Card>
+      )}
 
       {isSuperAdmin && markup && (
         <Card className="rounded-sm shadow-none">
