@@ -735,6 +735,7 @@ PRICING = {"sms": 0.25, "whatsapp": 0.40, "rcs": 0.50, "voice": 1.20, "email": 0
 # service), not by the flat PRICING["whatsapp"] above, which only remains as the fallback
 # for sends made without a company. Prices and the category lookup live in wa_pricing.py.
 from wa_pricing import WaPricing, build_wa_pricing_router
+from company_admin import build_company_admin_router
 wa_pricing = WaPricing(db, get_credentials=meta_wa_credentials,
                        list_templates=meta_wa.list_message_templates)
 
@@ -6628,6 +6629,10 @@ app.add_event_handler("startup", _wa_onboarding_router.ensure_indexes)
 # WhatsApp price per message by category: GET/PUT /api/settings/wa-pricing
 app.include_router(build_wa_pricing_router(
     pricing=wa_pricing, current_user=current_user, platform_only=platform_only, audit=audit))
+
+# Super Admin, one company: GET /api/companies/{id}/overview, POST /api/companies/{id}/admin-credentials
+app.include_router(build_company_admin_router(
+    db=db, platform_only=platform_only, audit=audit, hash_pw=hash_pw))
 app.add_event_handler("startup", wa_pricing.ensure_indexes)
 # Called by the Meta webhook above for `account_update` events
 wa_onboarding_handle_account_update = _wa_onboarding_router.handle_account_update
