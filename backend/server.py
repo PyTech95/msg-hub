@@ -1570,6 +1570,16 @@ async def facebook_oauth_callback(
     """
     from fastapi.responses import RedirectResponse
 
+    # Meta's hosted WhatsApp signup link can carry redirect_uri=<this URL>, so a client who
+    # finishes or leaves Meta's page lands here. That is not a Facebook Login: the client's
+    # account arrives through the account_update webhook (wa_onboarding.py). A login would
+    # carry the `state` it was started with; without one, send the browser to WhatsApp
+    # Setup, where the connection status shows, instead of answering with an API error.
+    if not state:
+        log.info("meta signup return: code=%s error=%s", bool(code), error or "-")
+        base = (os.environ.get("PUBLIC_BASE_URL") or "").rstrip("/")
+        return RedirectResponse(url=f"{base}/whatsapp-settings?meta_signup=returned", status_code=302)
+
     app_id = _fb_env("FACEBOOK_APP_ID", "FB_APP_ID")
     app_secret = _fb_env("FACEBOOK_APP_SECRET", "FB_APP_SECRET")
     redirect_uri = _fb_env("FACEBOOK_REDIRECT_URI")
