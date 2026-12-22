@@ -122,3 +122,20 @@ message was sold below cost.
   - A request that carries `state` (a real Facebook Login) behaves as before.
 - `WHATSAPP_ONBOARDING.md`
   - Notes the `redirect_uri` part of the signup link.
+
+## Companies page: details, change login, two-step delete (22 Dec 2026)
+- `backend/company_admin.py` (new), wired into `backend/server.py`. Platform Super Admin only.
+  - `GET /api/companies/{id}/overview`: what a company uses and what is running. Logins and last login,
+    wallet (balance, added and spent in 30 days, last recharge), WhatsApp numbers, the state of each service
+    (WhatsApp, SMS, OTP API, Voice, Email, Chatbots, API and webhooks) and 30 days of sending per channel.
+    No tokens or password hashes are returned.
+  - `POST /api/companies/{id}/admin-credentials`: change the company admin's login email, password, or both.
+    The user is signed out everywhere, the 5-wrong-tries lock for the email is cleared and open reset links
+    are cancelled. New password: 8 to 72 characters. The change is written to the audit log without the password.
+- `frontend/src/pages/Companies.jsx`
+  - Click a company (or **Details**) to see the overview.
+  - **Login** opens a box to change the email and set or generate a password. The new login is shown once.
+  - The delete icon no longer deletes. It opens a box that lists what will be lost, wallet balance included,
+    and the Delete button works only after the company name is typed.
+- `backend/tests/test_company_admin_unit.py` (new): `pytest tests/test_company_admin_unit.py -n 0`.
+- Not changed: `DELETE /api/companies/{id}` itself, the Login access switch, Add Company.
