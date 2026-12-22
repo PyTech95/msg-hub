@@ -59,6 +59,13 @@ subscribed for the app. `messages` must stay subscribed too.
 If the frontend was built with `REACT_APP_META_EMBEDDED_SIGNUP_URL`, that link
 is used when `META_EMBEDDED_SIGNUP_URL` is not set on the backend.
 
+The link Meta generates can end with `redirect_uri=.../api/auth/facebook/callback`
+(set under "customize" next to the link in the App Dashboard). A client who
+finishes or leaves Meta's page is then sent to that address. The backend
+forwards such a visit to `/whatsapp-settings`, where the connection status
+shows. Nothing is read from that visit: the account still arrives through the
+`account_update` webhook.
+
 ## Super Admin tools
 
 **WhatsApp Settings** (as Super Admin) lists every account that arrived through

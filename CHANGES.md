@@ -113,3 +113,12 @@ message was sold below cost.
 - SMS, RCS, voice, email and the OTP plans are unchanged.
 - Tests: `backend/tests/test_wa_pricing_unit.py` (31 tests).
 - Deploy: backend restart AND a frontend rebuild are needed.
+
+## Return from Meta's hosted WhatsApp signup (22 Dec 2026)
+- `backend/server.py`
+  - `GET /api/auth/facebook/callback` without `state` now redirects to `/whatsapp-settings?meta_signup=returned`
+    (absolute when `PUBLIC_BASE_URL` is set). Before, a client sent there by the signup link's `redirect_uri`
+    got a JSON error (503 or 400) even though the signup had gone through.
+  - A request that carries `state` (a real Facebook Login) behaves as before.
+- `WHATSAPP_ONBOARDING.md`
+  - Notes the `redirect_uri` part of the signup link.
